@@ -21,7 +21,16 @@ STATE = RUNTIME / "background-settings.json"
 MENU_LEASE = RUNTIME / "connect-menu.json"
 MARKER = "FeibiNativeBackgroundSettings"
 MARKER_VALUE = 0x46484942
+PARKED_STYLES = 0x00080000 | 0x08000000 | 0x80 | 0x20
 _next_recovery_scan = 0
+
+
+class ParkingError(RuntimeError):
+    def __init__(self, reason, window=None):
+        super().__init__('辅助窗口未安全停放，请回到 Codex 主窗口后按一次快捷键。')
+        self.details = {'kind': 'helper_parking', 'reason': reason}
+        if window:
+            self.details.update(rect=list(window.rect), dpi=window.dpi, exstyle=window.exstyle)
 
 
 def api():
@@ -33,6 +42,15 @@ def api():
     u.SetPropW.restype = wintypes.BOOL
     u.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
     u.SetLayeredWindowAttributes.restype = wintypes.BOOL
+    u.MonitorFromRect.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD]
+    u.MonitorFromRect.restype = wintypes.HMONITOR
+    u.IsZoomed.argtypes = [wintypes.HWND]
+    u.IsZoomed.restype = wintypes.BOOL
+    u.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.ShowWindowAsync.restype = wintypes.BOOL
+    u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    u.SetWindowPos.restype = wintypes.BOOL
     u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     setter = u.SetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else u.SetWindowLongW
     setter.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
@@ -97,22 +115,74 @@ def save_state(window, main_hwnd):
     os.replace(temporary, STATE)
 
 
-def parked_position(window, user):
-    return user.GetSystemMetrics(76)-max(1,window.rect[2]-window.rect[0])-128, user.GetSystemMetrics(77)
+def parked_position(window, user, to_right=False):
+    left = user.GetSystemMetrics(76)
+    width = max(1, window.rect[2] - window.rect[0])
+    x = left + user.GetSystemMetrics(78) + 128 if to_right else left - width - 128
+    return x, user.GetSystemMetrics(77)
 
 
-def invisible(window, alpha=0):
+def invisible(window, alpha=0, *, to_right=False):
     windows, setter = api()
-    style = windows.get_long(window.hwnd, -20)
+    live = window_from_state(windows, {'hwnd': window.hwnd, 'pid': window.pid})
+    if not live:
+        raise ParkingError('ownership_changed')
     # Keep WS_VISIBLE for Chromium accessibility, while preventing painting/focus/taskbar.
-    setter(window.hwnd, -20, (style | 0x00080000 | 0x08000000 | 0x80 | 0x20) & ~0x40000)
+    setter(window.hwnd, -20, (live.exstyle | PARKED_STYLES) & ~0x40000)
     if not windows.user32.SetLayeredWindowAttributes(window.hwnd, 0, alpha, 2):
-        raise ctypes.WinError(ctypes.get_last_error())
-    user=windows.user32
-    user.SetWindowPos.argtypes=[wintypes.HWND,wintypes.HWND,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.UINT]
-    x,y=parked_position(window,user)
-    if not user.SetWindowPos(window.hwnd,wintypes.HWND(1),x,y,0,0,0x0001 | 0x0010 | 0x0040):
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise ParkingError('layered_style_failed', live) from ctypes.WinError(ctypes.get_last_error())
+    user = windows.user32
+    x, y = parked_position(live, user, to_right)
+    # SWP_NOSENDCHANGING avoids application-side clamping during this move.
+    flags = 0x0001 | 0x0010 | 0x0040 | 0x0400
+    if not user.SetWindowPos(window.hwnd, wintypes.HWND(1), x, y, 0, 0, flags):
+        raise ParkingError('position_failed', live) from ctypes.WinError(ctypes.get_last_error())
+
+
+def parking_problem(user, window):
+    if not window:
+        return 'ownership_changed'
+    if user.GetForegroundWindow() == window.hwnd:
+        return 'helper_has_focus'
+    if user.IsIconic(window.hwnd) or user.IsZoomed(window.hwnd):
+        return 'minimized_or_maximized'
+    left, top, right, bottom = window.rect
+    if not window.visible or right <= left or bottom <= top:
+        return 'invalid_window_rect'
+    if window.exstyle & PARKED_STYLES != PARKED_STYLES or window.exstyle & 0x8:
+        return 'window_styles_changed'
+    if user.MonitorFromRect(ctypes.byref(wintypes.RECT(*window.rect)), 0):
+        return 'overlaps_display'
+    return None
+
+
+def ensure_parked(window, alpha):
+    """Check the marked HWND against actual monitors before enabling it."""
+    windows, _ = api()
+    user = windows.user32
+    identity = {'hwnd': window.hwnd, 'pid': window.pid}
+    moves = 0
+    restore_requested = False
+    deadline = time.monotonic() + .65
+    while True:
+        live = window_from_state(windows, identity)
+        reason = parking_problem(user, live)
+        if reason is None:
+            if user.SetLayeredWindowAttributes(window.hwnd, 0, alpha, 2):
+                return live
+            raise ParkingError('layered_style_failed', live)
+        if live is None or time.monotonic() >= deadline:
+            raise ParkingError(reason, live)
+        if reason == 'minimized_or_maximized' and not restore_requested:
+            invisible(live)
+            # SW_SHOWNOACTIVATE requests the normal window state without focus.
+            if not user.ShowWindowAsync(live.hwnd, 4):
+                raise ParkingError('restore_failed', live)
+            restore_requested = True
+        elif reason not in ('minimized_or_maximized', 'helper_has_focus') and moves < 3:
+            invisible(live, to_right=moves == 2)
+            moves += 1
+        time.sleep(.045)
 
 
 def invoke_background(control):
@@ -133,17 +203,7 @@ def click_background(control, window):
     windows, _ = api()
     u = windows.user32
     identity = {'hwnd': window.hwnd, 'pid': window.pid}
-    live = window_from_state(windows, identity)
-    required = 0x08000000 | 0x20
-
-    def parked(window):
-        return window.rect[2] < u.GetSystemMetrics(76) and window.exstyle & required == required
-
-    if live and u.GetForegroundWindow() != live.hwnd and not parked(live):
-        invisible(live, alpha=1)
-        live = window_from_state(windows, identity)
-    if not live or not parked(live) or u.GetForegroundWindow() == live.hwnd:
-        raise RuntimeError('只允许操作已停放的后台设置控件。')
+    live = ensure_parked(window, alpha=1)
     bounds = control.BoundingRectangle
     x, y = (bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2
     left, top, right, bottom = live.rect
@@ -170,7 +230,12 @@ def click_background(control, window):
         raise RuntimeError("无法唯一定位后台按钮所在的渲染窗口。")
     point = wintypes.POINT(x, y)
     u.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
-    u.ScreenToClient(candidates[0], ctypes.byref(point))
+    if not u.ScreenToClient(candidates[0], ctypes.byref(point)):
+        raise ParkingError('renderer_changed', live)
+    current = window_from_state(windows, identity)
+    reason = parking_problem(u, current)
+    if reason or current.rect != live.rect or current.dpi != live.dpi:
+        raise ParkingError(reason or 'geometry_changed', current)
     position = (point.y & 0xffff) << 16 | (point.x & 0xffff)
     u.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
         wintypes.LPARAM, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
@@ -494,6 +559,7 @@ def navigate_setup(control, helper, key, destination):
     """Navigate on the parked window and return the observed destination."""
     from comtypes import COMError
     started = time.perf_counter()
+    ensure_parked(helper, alpha=1)
     parked_attempted = False
     if key == 'profile':
         expand = control.GetPattern(native.automation().PatternId.ExpandCollapsePattern)
@@ -516,6 +582,8 @@ def navigate_setup(control, helper, key, destination):
         if not expand or expand.ExpandCollapseState == 0:
             try:
                 click_background(control, helper)
+            except ParkingError:
+                raise
             except (COMError, OSError, RuntimeError) as error:
                 logging.info('Connection navigation: parked profile entry unavailable (%s)', error)
             else:
@@ -578,31 +646,35 @@ def wait_for_pet_actions(hwnd, seconds):
 def finish_prepare(helper, target=None, allow_created_foreground=False):
     windows, _ = api()
     user = windows.user32
-    live = window_from_state(windows, {'hwnd': helper.hwnd, 'pid': helper.pid})
-    if not live or (not allow_created_foreground and user.GetForegroundWindow() == helper.hwnd):
-        raise RuntimeError('后台窗口身份或前台状态有变化，请在 Codex 重新按 F8。')
-    helper = live
+    identity = {'hwnd': helper.hwnd, 'pid': helper.pid}
     user.EnableWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
-    # Park before enabling or changing alpha: even a killed setup worker must
-    # never leave a near-transparent, enabled window over the user's desktop.
-    invisible(helper,alpha=1)
-    user.EnableWindow(helper.hwnd, True)
-    # Alpha-zero Chromium pages can stop publishing/updating their accessibility
-    # tree on other GPUs. Allow initialization at alpha 1, without activation.
-    user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    prepared = False
     try:
+        # Alpha-zero Chromium pages can stop publishing accessibility updates.
+        # Apply alpha 1 and enable input only after off-screen verification.
+        helper = ensure_parked(helper, alpha=1)
+        prepared = True
+        user.EnableWindow(helper.hwnd, True)
         if allow_created_foreground:
             return _finish_prepare(helper, target, fresh_helper=True)
         return _finish_prepare(helper, target)
     finally:
-        try:
-            invisible(helper)
-        finally:
-            user.EnableWindow(helper.hwnd, False)
+        live = window_from_state(windows, identity) if prepared else None
+        if live:
+            try:
+                if parking_problem(user, live):
+                    invisible(live)
+                else:
+                    user.SetLayeredWindowAttributes(live.hwnd, 0, 0, 2)
+            except (OSError, ParkingError):
+                logging.exception('Could not conceal helper while finishing setup')
+            finally:
+                if window_from_state(windows, identity):
+                    user.EnableWindow(live.hwnd, False)
 
 
 def _finish_prepare(helper, target=None, fresh_helper=False):
+    from comtypes import COMError
     r = native.automation().ControlFromHandle(helper.hwnd)
     # New windows may asynchronously restore the settings route. Wait for a
     # usable route rather than treating its temporary blank tree as menu failure.
@@ -637,10 +709,13 @@ def _finish_prepare(helper, target=None, fresh_helper=False):
         control = navigate_setup(control, helper, 'settings', lambda timeout: setup_control(r, 'pets', timeout))
     section = control
     pet_page_started = time.monotonic()
+    used_uia = False
+    ensure_parked(helper, alpha=1)
     try:
         msaa_controls.execute(setup_action(section, helper, 'pets'))
     except Exception:
         invoke_background(section)
+        used_uia = True
     try:
         # Opening the section and receiving the pet list are asynchronous.
         # Give it time to fill before retrying the navigation.
@@ -651,10 +726,22 @@ def _finish_prepare(helper, target=None, fresh_helper=False):
         section = setup_control(r, 'pets')
         if section is None:
             raise
-        logging.info('Connection navigation: pet cards unavailable after %.0f ms, retrying on the parked window',
-                     (time.monotonic() - pet_page_started) * 1000)
-        click_background(section, helper)
-        actions = wait_for_pet_actions(helper.hwnd, 5)
+        actions = None
+        if not used_uia:
+            ensure_parked(helper, alpha=1)
+            try:
+                invoke_background(section)
+                actions = wait_for_pet_actions(helper.hwnd, 2)
+            except (RuntimeError, COMError) as retry_error:
+                if ambiguous_cards(retry_error):
+                    raise
+        if actions is None:
+            section = setup_control(r, 'pets')
+            if section is None:
+                raise
+            logging.info('Connection navigation: retrying the pets tab on the parked window')
+            click_background(section, helper)
+            actions = wait_for_pet_actions(helper.hwnd, 5)
     logging.info('Connection navigation: pet cards ready in %.0f ms', (time.monotonic() - pet_page_started) * 1000)
     if target:
         return actions[target]
@@ -707,22 +794,16 @@ class BackgroundSelection:
         windows, _ = api()
         hwnd = self.window.hwnd
         identity = {'hwnd': hwnd, 'pid': self.window.pid}
-        helper = window_from_state(windows, identity)
-        required_styles = 0x00080000 | 0x08000000 | 0x20 | 0x80
-        def parked(window):
-            return (window.rect[2] <= user.GetSystemMetrics(76)
-                    and window.exstyle & required_styles == required_styles and not window.exstyle & 0x8)
-
-        if helper and user.GetForegroundWindow() != hwnd and not parked(helper):
-            invisible(helper)
-            helper = window_from_state(windows, identity)
-        if not helper or user.GetForegroundWindow() == hwnd or not parked(helper):
-            raise RuntimeError('辅助窗口未安全停放，已取消原生选择。')
+        ensure_parked(self.window, alpha=0)
         previous_id = native.preferences().get('selected-avatar-id')
         try:
             user.EnableWindow(hwnd, True)
             if before_action:
                 before_action()
+            live = window_from_state(windows, identity)
+            reason = parking_problem(user, live)
+            if reason:
+                raise ParkingError(reason, live)
             msaa_controls.execute(card)
             deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
@@ -746,8 +827,7 @@ def release_helper_focus(helper=None):
     windows, _ = api()
     if helper is None:
         helper = owned_window(recover=False)
-    if helper and (helper.rect[2] >= windows.user32.GetSystemMetrics(76)
-                   or helper.exstyle & 0x8 or not helper.exstyle & 0x20):
+    if helper and parking_problem(windows.user32, helper) not in (None, 'helper_has_focus'):
         invisible(helper)
 
 

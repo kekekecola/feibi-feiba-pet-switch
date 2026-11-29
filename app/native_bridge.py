@@ -516,7 +516,9 @@ class Bridge:
                 self.ack(command_id, 'cancelled', message)
                 return
             last_error = self.state.get('error') or ''
-            replace = helper and last_error.startswith(('后台导航没有响应', '后台个人资料菜单', '辅助 GPT 窗口尚未加载完成'))
+            details = self.state.get('control_details') or {}
+            replace = helper and (details.get('kind') == 'helper_parking' or last_error.startswith(
+                ('后台导航没有响应', '后台个人资料菜单', '辅助 GPT 窗口尚未加载完成', '只允许操作已停放的后台设置控件')))
             if not helper or replace:
                 if time.monotonic() < self.next_manual_reconnect:
                     self.ack(command_id, 'ignored_busy', '请稍等后再按 F8。')

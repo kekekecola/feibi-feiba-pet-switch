@@ -79,6 +79,22 @@ class ReconnectReadinessTests(unittest.TestCase):
         self.assertEqual(service.ack.call_args.args[1], 'cancelled')
         self.assertTrue(service.state['hotkey_registered'])
 
+    def test_parking_failure_rebuild_requires_a_new_press_in_codex(self):
+        service = self.service()
+        service.state['control_details'] = {'kind': 'helper_parking', 'reason': 'overlaps_display'}
+        helper = SimpleNamespace(hwnd=12, pid=42)
+        intent = {'hwnd': 11, 'pid': 42}
+        with patch.object(bridge.native, 'Windows') as windows, \
+             patch.object(bridge.background, 'owned_window', return_value=helper), \
+             patch.object(bridge.background, 'capture_setup_intent', side_effect=[None, intent]), \
+             patch.object(bridge.threading, 'Thread') as thread:
+            windows.return_value.has_primary_window.return_value = True
+            service.request('toggle')
+            thread.assert_not_called()
+            service.request('toggle')
+        self.assertTrue(intent['replace_helper'])
+        thread.assert_called_once_with(target=service.worker, args=('toggle', None, intent), daemon=True)
+
     def test_background_does_not_retry_after_failure(self):
         service = self.service()
         with patch.object(bridge.threading, 'Thread') as thread, \

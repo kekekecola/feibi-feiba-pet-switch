@@ -18,6 +18,18 @@ from request_lifecycle import claim
 
 
 class TransitionReadinessTests(unittest.TestCase):
+    def helper_window(self, rect=(-1000, 0, -128, 600), dpi=96):
+        return background.native.NativeWindow(11, 22, 'ChatGPT', 'Chrome_WidgetWin_1',
+                                              True, 0, background.PARKED_STYLES, rect, dpi)
+
+    def window_api(self):
+        windows = Mock()
+        windows.user32.GetForegroundWindow.return_value = 99
+        windows.user32.IsIconic.return_value = False
+        windows.user32.IsZoomed.return_value = False
+        windows.user32.MonitorFromRect.return_value = None
+        return windows
+
     def test_prepare_without_helper_does_not_inspect_main_window(self):
         with patch.object(background, 'owned_window', return_value=None), patch.object(background, 'api') as api:
             with self.assertRaisesRegex(RuntimeError, '尚未连接'):
@@ -82,19 +94,20 @@ class TransitionReadinessTests(unittest.TestCase):
 
     def test_repark_requires_same_marked_window_before_selection(self):
         selector = background.BackgroundSelection.__new__(background.BackgroundSelection)
-        selector.windows = Mock()
+        selector.windows = self.window_api()
         selector.window = SimpleNamespace(hwnd=11, pid=22)
         user = selector.windows.user32
         user.GetForegroundWindow.return_value = 99
         user.GetSystemMetrics.return_value = 0
-        moved = SimpleNamespace(rect=(0, 0, 800, 600), exstyle=0x080800A0)
+        moved = self.helper_window(rect=(0, 0, 800, 600))
+        user.MonitorFromRect.return_value = 100
         with patch.object(background, 'api', return_value=(selector.windows, Mock())), \
              patch.object(background, 'window_from_state', side_effect=[moved, None]), \
              patch.object(background, 'invisible') as park, \
              patch.object(background.msaa_controls, 'execute') as execute:
             with self.assertRaisesRegex(RuntimeError, '未安全停放'):
                 selector.select('feiba', object())
-        park.assert_called_once_with(moved)
+        park.assert_called_once_with(moved, to_right=False)
         execute.assert_not_called()
         user.EnableWindow.assert_not_called()
 
@@ -111,13 +124,14 @@ class TransitionReadinessTests(unittest.TestCase):
 
     def test_cg_gate_runs_immediately_before_native_action(self):
         selector = background.BackgroundSelection.__new__(background.BackgroundSelection)
-        selector.windows = Mock()
+        selector.windows = self.window_api()
         user = selector.windows.user32
         user.GetForegroundWindow.return_value = 99
         user.GetSystemMetrics.return_value = 0
         selector.window = SimpleNamespace(hwnd=11, pid=22)
-        helper = SimpleNamespace(rect=(-1000, 0, -128, 600), exstyle=0x080800A0)
-        with patch.object(background, 'window_from_state', return_value=helper), \
+        helper = self.helper_window()
+        with patch.object(background, 'api', return_value=(selector.windows, Mock())), \
+             patch.object(background, 'window_from_state', return_value=helper), \
              patch.object(background.native, 'preferences', return_value={}), \
              patch.object(background.msaa_controls, 'execute') as execute:
             with self.assertRaisesRegex(RuntimeError, 'CG'):
@@ -175,6 +189,7 @@ class TransitionReadinessTests(unittest.TestCase):
         with patch.object(background.native, 'automation'), \
              patch.object(background, 'find_setup_route', return_value=('settings', settings_entry)), \
              patch.object(background, 'navigate_setup', return_value=pets_entry) as navigate, \
+             patch.object(background, 'ensure_parked'), \
              patch.object(background, 'setup_action'), \
              patch.object(background.msaa_controls, 'execute'), \
              patch.object(background.msaa_controls, 'pet_actions') as scan, \
@@ -184,10 +199,70 @@ class TransitionReadinessTests(unittest.TestCase):
         scan.assert_not_called()
         wait.assert_called_once_with(11, 4)
 
+    def test_pet_navigation_retries_semantically_before_sending_pointer_messages(self):
+        helper, section = self.helper_window(), Mock()
+        missing = msaa_controls.PetControlsError(['菲比啾比'], [], {})
+        card = object()
+        with patch.object(background.native, 'automation'), \
+             patch.object(background, 'find_setup_route', return_value=('pets', section)), \
+             patch.object(background, 'setup_control', return_value=section), \
+             patch.object(background, 'ensure_parked'), \
+             patch.object(background, 'setup_action'), \
+             patch.object(background.msaa_controls, 'execute'), \
+             patch.object(background.msaa_controls, 'pet_actions', side_effect=missing), \
+             patch.object(background, 'wait_for_pet_actions', side_effect=[missing, {'feiba': card}]), \
+             patch.object(background, 'invoke_background') as invoke, \
+             patch.object(background, 'click_background') as click:
+            self.assertIs(background._finish_prepare(helper, target='feiba', fresh_helper=True), card)
+        invoke.assert_called_once_with(section)
+        click.assert_not_called()
+
+    def test_parking_uses_fresh_dimensions_after_dpi_change(self):
+        windows = self.window_api()
+        first = self.helper_window(rect=(0, 0, 800, 600), dpi=96)
+        resized = self.helper_window(rect=(-900, 0, 350, 900), dpi=144)
+        parked = self.helper_window(rect=(-1400, 0, -150, 900), dpi=144)
+        windows.user32.MonitorFromRect.side_effect = [100, 100, None]
+        with patch.object(background, 'api', return_value=(windows, Mock())), \
+             patch.object(background, 'window_from_state', side_effect=[first, resized, parked]), \
+             patch.object(background, 'invisible') as move, \
+             patch.object(background.time, 'sleep'):
+            self.assertIs(background.ensure_parked(first, alpha=1), parked)
+        self.assertEqual([call.args[0] for call in move.call_args_list], [first, resized])
+        windows.user32.SetLayeredWindowAttributes.assert_called_once_with(11, 0, 1, 2)
+
+    def test_helper_taking_focus_aborts_without_moving_or_clicking_it(self):
+        windows = self.window_api()
+        helper = self.helper_window()
+        windows.user32.GetForegroundWindow.return_value = helper.hwnd
+        with patch.object(background, 'api', return_value=(windows, Mock())), \
+             patch.object(background, 'window_from_state', return_value=helper), \
+             patch.object(background, 'invisible') as move, \
+             patch.object(background.time, 'monotonic', side_effect=[0, 1]):
+            with self.assertRaises(background.ParkingError) as failure:
+                background.click_background(Mock(), helper)
+        self.assertEqual(failure.exception.details['reason'], 'helper_has_focus')
+        move.assert_not_called()
+        windows.user32.SendMessageTimeoutW.assert_not_called()
+
+    def test_pointer_messages_abort_if_helper_moves_after_control_lookup(self):
+        windows = self.window_api()
+        helper = self.helper_window()
+        moved = self.helper_window(rect=(-1050, 0, -178, 600))
+        control = Mock(BoundingRectangle=SimpleNamespace(left=-768, right=-700, top=50, bottom=100))
+        with patch.object(background, 'api', return_value=(windows, Mock())), \
+             patch.object(background, 'ensure_parked', return_value=helper), \
+             patch.object(background, 'window_from_state', return_value=moved):
+            with self.assertRaises(background.ParkingError) as failure:
+                background.click_background(control, helper)
+        self.assertEqual(failure.exception.details['reason'], 'geometry_changed')
+        windows.user32.SendMessageTimeoutW.assert_not_called()
+
     def test_profile_uses_parked_window_after_short_unsuccessful_expand(self):
         control, helper, settings = Mock(), Mock(), Mock()
         control.GetPattern.return_value.ExpandCollapseState = 0
         with patch.object(background.native, 'automation'), \
+             patch.object(background, 'ensure_parked'), \
              patch.object(background, 'click_background') as click, \
              patch.object(background, 'setup_action') as semantic:
             destination = Mock(side_effect=[None, settings])
@@ -200,6 +275,7 @@ class TransitionReadinessTests(unittest.TestCase):
         control = Mock()
         control.GetPattern.return_value.ExpandCollapseState = 1
         with patch.object(background.native, 'automation'), \
+             patch.object(background, 'ensure_parked'), \
              patch.object(background, 'click_background') as click:
             with self.assertRaisesRegex(RuntimeError, '个人资料菜单已打开'):
                 background.navigate_setup(control, Mock(), 'profile', lambda timeout: None)
@@ -210,6 +286,7 @@ class TransitionReadinessTests(unittest.TestCase):
         control.GetPattern.return_value.ExpandCollapseState = 0
         destination = Mock(side_effect=[None, None, settings])
         with patch.object(background.native, 'automation'), \
+             patch.object(background, 'ensure_parked'), \
              patch.object(background, 'click_background', side_effect=[RuntimeError('window moved'), None]) as click, \
              patch.object(background, 'setup_action'), \
              patch.object(background.msaa_controls, 'execute'):
@@ -346,23 +423,22 @@ class TransitionReadinessTests(unittest.TestCase):
                 self.assertFalse(claim(Path(folder) / 'decisions', data))
 
     def test_helper_is_hidden_and_disabled_even_when_preparation_fails(self):
-        windows = Mock();helper = SimpleNamespace(hwnd=11,pid=22)
+        windows, helper = self.window_api(), self.helper_window()
         with patch.object(background, 'api', return_value=(windows, Mock())), \
              patch.object(background, 'window_from_state', return_value=helper), \
-             patch.object(background, '_finish_prepare', side_effect=RuntimeError('menu failed')), \
-             patch.object(background, 'invisible') as invisible:
-            with self.assertRaises(RuntimeError):
+             patch.object(background, '_finish_prepare', side_effect=RuntimeError('menu failed')):
+            with self.assertRaisesRegex(RuntimeError, 'menu failed'):
                 background.finish_prepare(helper)
-            self.assertEqual(invisible.call_count,2)
-            self.assertEqual(invisible.call_args_list[0].kwargs,{'alpha':1})
+            self.assertEqual([call.args[2] for call in windows.user32.SetLayeredWindowAttributes.call_args_list], [1, 0])
             self.assertEqual(windows.user32.EnableWindow.call_args.args, (11, False))
 
     def test_helper_is_outside_all_monitors_and_never_topmost(self):
         windows=Mock();user=windows.user32
         user.GetSystemMetrics.side_effect=lambda index:{76:-1920,77:-300}[index]
-        windows.get_long.return_value=0x40000
-        setter=Mock();helper=SimpleNamespace(hwnd=11,rect=(0,0,1400,900))
-        with patch.object(background,'api',return_value=(windows,setter)):
+        setter=Mock();helper=self.helper_window(rect=(0,0,1400,900))
+        helper.exstyle = 0x40000
+        with patch.object(background,'api',return_value=(windows,setter)), \
+             patch.object(background, 'window_from_state', return_value=helper):
             background.invisible(helper,alpha=1)
         style=setter.call_args.args[2]
         self.assertTrue(style&0x20);self.assertTrue(style&0x08000000)
@@ -370,14 +446,17 @@ class TransitionReadinessTests(unittest.TestCase):
         args=user.SetWindowPos.call_args.args
         self.assertEqual(args[1].value,1) # HWND_BOTTOM, never HWND_TOPMOST
         self.assertLess(args[2]+1400,-1920)
+        self.assertTrue(args[6] & 0x0010)
 
     def test_parking_happens_before_helper_can_receive_input(self):
-        windows=Mock();events=[];helper=SimpleNamespace(hwnd=11,pid=22)
+        windows, helper = self.window_api(), self.helper_window()
+        events = []
         windows.user32.EnableWindow.side_effect=lambda hwnd,enabled:events.append(('enabled',enabled))
         with patch.object(background,'api',return_value=(windows,Mock())), \
              patch.object(background,'window_from_state',return_value=helper), \
-             patch.object(background,'invisible',side_effect=lambda *a,**k:events.append(('park',k.get('alpha',0)))), \
+             patch.object(background, 'ensure_parked', return_value=helper) as park, \
              patch.object(background,'_finish_prepare',return_value={'prepared':True}):
+            park.side_effect = lambda window, alpha: events.append(('park', alpha)) or helper
             background.finish_prepare(helper)
         self.assertEqual(events[0],('park',1))
         self.assertEqual(events[1],('enabled',True))
