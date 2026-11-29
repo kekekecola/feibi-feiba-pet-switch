@@ -18,6 +18,8 @@ def status_label(state):
     if state.get('hotkey_error') or state.get('settings_error'):
         return '快捷键异常'
     phase = state.get('phase')
+    if phase == 'connecting_on_press':
+        return '正在连接，无需再按'
     if phase == 'idle':
         if pet_ready(state):
             return '可以切换' if state.get('hotkey_registered') else '快捷键未注册'

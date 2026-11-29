@@ -266,34 +266,49 @@ def cleanup_connection_menu():
         MENU_LEASE.unlink(missing_ok=True)
 
 
+def wait_for_setup_menu(windows, root, intent):
+    """Wait under the original foreground window before opening the menu once."""
+    user = windows.user32
+    deadline = time.monotonic() + 6
+    previous_tick = None
+    quiet_since = time.monotonic()
+    pattern = None
+    trigger_vk = intent.get('trigger_vk')
+    if trigger_vk:
+        user.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user.GetAsyncKeyState.restype = ctypes.c_short
+    while time.monotonic() < deadline:
+        if not same_foreground(windows, intent):
+            raise RuntimeError('前台窗口已变化，已取消本次连接。')
+        tick = input_tick(user)
+        if tick is None:
+            raise RuntimeError('无法确认当前输入状态。')
+        key_down = trigger_vk and user.GetAsyncKeyState(trigger_vk) & 0x8000
+        if key_down or tick != previous_tick:
+            previous_tick = tick
+            quiet_since = time.monotonic()
+        if pattern is None:
+            pattern = file_pattern(root)
+        if pattern is not None:
+            if pattern.ExpandCollapseState != 0:
+                raise RuntimeError('文件菜单正在使用，已取消本次连接。')
+            if time.monotonic() - quiet_since >= .25:
+                settled = intent | {'input': tick}
+                if still_user_request(windows, settled):
+                    return pattern, settled
+        time.sleep(.08)
+    if pattern is None:
+        raise RuntimeError('Codex 文件菜单尚未就绪，已取消本次连接。')
+    raise RuntimeError('输入持续变化，已取消本次连接。')
+
+
 def provision(intent):
     windows, _ = api()
     user = windows.user32
     if not same_foreground(windows, intent) or time.monotonic() - intent['captured'] > 10:
         raise RuntimeError('首次连接时请在 Codex 前台按 F8。')
-    original = {w.hwnd for w in windows.enumerate()}
     root = native.automation().ControlFromHandle(intent['hwnd'])
-    pattern = file_pattern(root)
-    if pattern and pattern.ExpandCollapseState != 0:
-        raise RuntimeError('文件菜单正在使用或不可安全展开。请收起菜单后在 Codex 按 F8。')
-    # WM_HOTKEY is sent on key-down. Let the triggering key-up settle
-    # before leasing the menu, then require a quiet interval.
-    time.sleep(.16)
-    tick = input_tick(user)
-    if tick is None:
-        raise RuntimeError('无法确认当前输入状态。')
-    intent = intent | {'input': tick}
-    time.sleep(.12)
-    # A newly opened main window can exist before its file menu provider does.
-    # Observe readiness under the original foreground/input lease. Expand once.
-    deadline = time.monotonic() + 6
-    while not pattern and time.monotonic() < deadline and still_user_request(windows, intent):
-        time.sleep(.12)
-        pattern = file_pattern(root)
-    if not still_user_request(windows, intent):
-        raise RuntimeError('检测到后续输入，已取消本次连接。')
-    if not pattern or pattern.ExpandCollapseState != 0:
-        raise RuntimeError('文件菜单尚未就绪或正在使用，已取消连接。')
+    pattern, intent = wait_for_setup_menu(windows, root, intent)
     lease = intent | {'expires':time.time()+65}
     MENU_LEASE.write_text(json.dumps(lease), encoding='utf-8')
     found = []
@@ -321,10 +336,14 @@ def provision(intent):
 
     watcher = None
     try:
+        if not still_user_request(windows, intent) or pattern.ExpandCollapseState != 0:
+            MENU_LEASE.unlink(missing_ok=True)
+            raise RuntimeError('展开菜单前焦点、输入或菜单状态已变化。')
         pattern.Expand(waitTime=0)
         menu = setup_control(root, 'new_window', 1.25)
         if menu is None:
             raise RuntimeError('本次未找到新窗口入口。')
+        original = {w.hwnd for w in windows.enumerate()}
         if not still_user_request(windows, intent):
             raise RuntimeError('检测到后续输入，已取消本次连接。')
         watcher = threading.Thread(target=catch_window, daemon=True)
@@ -347,7 +366,8 @@ def prepare(intent=None):
     if helper is not None and intent and intent.get('replace_helper'):
         windows, _ = api()
         if not still_user_request(windows, intent):
-            raise RuntimeError('当前输入或焦点已变化，已取消重连。')
+            root = native.automation().ControlFromHandle(intent['hwnd'])
+            _, intent = wait_for_setup_menu(windows, root, intent)
         close()
         helper = owned_window()
         if helper is not None:
@@ -391,47 +411,78 @@ def prepare(intent=None):
     return {'prepared': True, 'hwnd': helper.hwnd, 'reused': True}
 
 
-def setup_control(root, key, timeout=.2):
+def find_setup_route(root, keys, timeout=0):
+    """Find the highest-priority available route in a single UIA snapshot."""
     from comtypes import COMError
     from uiautomation.uiautomation import _AutomationClient
     auto = native.automation()
     types = auto.ControlType
-    kinds = (types.ButtonControl, types.TabItemControl, types.HyperlinkControl) if key == 'pets' else (types.MenuItemControl, types.ButtonControl)
+    menu_types = (types.MenuItemControl, types.ButtonControl)
+    pet_types = (types.ButtonControl, types.TabItemControl, types.HyperlinkControl)
+    rules = [(key, pet_types if key == 'pets' else menu_types, re.compile(ui_labels.pattern(key))) for key in keys]
+    kinds = sorted({kind for _, allowed, _ in rules for kind in allowed})
     uia = _AutomationClient.instance().IUIAutomation
     condition = uia.CreatePropertyCondition(auto.PropertyId.ControlTypeProperty, kinds[0])
     for kind in kinds[1:]:
         condition = uia.CreateOrCondition(condition, uia.CreatePropertyCondition(auto.PropertyId.ControlTypeProperty, kind))
     cache = uia.CreateCacheRequest()
     cache.AddProperty(auto.PropertyId.NameProperty)
-    match = re.compile(ui_labels.pattern(key))
+    cache.AddProperty(auto.PropertyId.ControlTypeProperty)
     deadline = time.monotonic() + timeout
     while True:
         try:
             nodes = root.Element.FindAllBuildCache(4, condition, cache)
+            matches = {key: [] for key in keys}
             for index in range(nodes.Length):
                 node = nodes.GetElement(index)
-                if match.search(node.CachedName or ''):
-                    return auto.Control.CreateControlFromElement(node)
+                name, kind = node.CachedName or '', node.CachedControlType
+                for key, allowed, pattern in rules:
+                    if kind in allowed and pattern.search(name):
+                        matches[key].append(node)
+            for key in keys:
+                if len(matches[key]) > 1:
+                    raise RuntimeError('后台导航入口不唯一：' + key)
+                if matches[key]:
+                    control = auto.Control.CreateControlFromElement(matches[key][0])
+                    if control is not None:
+                        return key, control
         except COMError:
             pass  # Chromium can replace a node while the new window loads.
         if time.monotonic() >= deadline:
-            return None
+            return None, None
         time.sleep(.08)
 
 
-def navigate_setup(root, helper, key, destination):
+def setup_control(root, key, timeout=.2):
+    return find_setup_route(root, (key,), timeout)[1]
+
+
+def setup_action(control, helper, key):
+    """Prefer the observed node's native MSAA action on the parked settings window."""
+    from comtypes import COMError
+    label = re.compile(ui_labels.pattern(key))
+    try:
+        legacy = control.GetPattern(native.automation().PatternId.LegacyIAccessiblePattern)
+        if legacy and legacy.Role in msaa_controls.ACTION_ROLES and legacy.DefaultAction and label.search(legacy.Name or ''):
+            accessible = legacy.GetIAccessible()
+            if accessible:
+                return accessible, legacy.ChildId
+    except (COMError, OSError, AttributeError):
+        pass
+    return msaa_controls.semantic_action(helper.hwnd, label)
+
+
+def navigate_setup(control, helper, key, destination):
     """One semantic action, observed result, then one setup-only message fallback."""
-    control = setup_control(root, key)
-    if control is None:
-        raise RuntimeError('后台导航入口未就绪：' + key)
     if key == 'profile':
         expand = control.GetPattern(native.automation().PatternId.ExpandCollapsePattern)
         if expand:
             try:
                 if expand.ExpandCollapseState == 0:
                     expand.Expand(waitTime=0)
-                if destination():
-                    return
+                next_control = destination()
+                if next_control is not None:
+                    return next_control
                 if expand.ExpandCollapseState == 1:
                     raise RuntimeError('后台个人资料菜单已打开，设置入口尚未出现。')
             except RuntimeError:
@@ -439,23 +490,27 @@ def navigate_setup(root, helper, key, destination):
             except Exception:
                 logging.debug('Profile expansion unavailable on owned helper', exc_info=True)
     try:
-        msaa_controls.execute(msaa_controls.semantic_action(helper.hwnd, ui_labels.pattern(key)))
+        msaa_controls.execute(setup_action(control, helper, key))
     except Exception:
         try:
             invoke_background(control)
         except Exception:
             logging.warning('Setup navigation pattern unavailable: %s', key)
             click_background(control, helper)
-            if not destination():
+            next_control = destination()
+            if next_control is None:
                 raise RuntimeError('后台导航没有响应：' + key)
-            return
-    if destination():
-        return
+            return next_control
+    next_control = destination()
+    if next_control is not None:
+        return next_control
     # Some providers advertise an action which is a no-op. Do not double-toggle
     # an already-open menu; re-observe the destination before sending messages.
     click_background(control, helper)
-    if not destination():
+    next_control = destination()
+    if next_control is None:
         raise RuntimeError('后台导航没有响应：' + key)
+    return next_control
 
 
 def ambiguous_cards(error):
@@ -513,25 +568,20 @@ def _finish_prepare(helper, target=None):
         except RuntimeError as error:
             if ambiguous_cards(error):
                 raise
-        section = setup_control(r, 'pets', 0)
-        if section is not None:
-            break
-        settings_visible = setup_control(r, 'settings', 0) is not None
-        if settings_visible or setup_control(r, 'profile', 0) is not None:
+        route, control = find_setup_route(r, ('pets', 'settings', 'profile'))
+        if control is not None:
             break
         if time.monotonic() >= deadline:
             raise RuntimeError('辅助 GPT 窗口尚未加载完成。')
         time.sleep(.15)
-    if section is None:
-        # A pre-existing profile menu must be used directly, not toggled closed.
-        if not settings_visible:
-            navigate_setup(r, helper, 'profile', lambda: setup_control(r, 'settings', 3) is not None)
-        navigate_setup(r, helper, 'settings', lambda: setup_control(r, 'pets', 3) is not None)
-        section = setup_control(r, 'pets')
-    if section is None:
-        raise RuntimeError('后台宠物设置入口在加载期间消失。')
+    if route == 'profile':
+        control = navigate_setup(control, helper, 'profile', lambda: setup_control(r, 'settings', 3))
+        route = 'settings'
+    if route == 'settings':
+        control = navigate_setup(control, helper, 'settings', lambda: setup_control(r, 'pets', 3))
+    section = control
     try:
-        msaa_controls.execute(msaa_controls.semantic_action(helper.hwnd, ui_labels.pattern('pets')))
+        msaa_controls.execute(setup_action(section, helper, 'pets'))
     except Exception:
         invoke_background(section)
     try:

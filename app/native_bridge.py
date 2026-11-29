@@ -403,27 +403,39 @@ class Bridge:
         self.open_room(page)
 
     def open_room(self,page=None,retry=False):
-        nonce=uuid.uuid4().hex
-        self.room_open_nonce=nonce
-        write_json(RUNTIME/'control-room-request.json',dict(nonce=nonce,page=page))
+        if not retry:
+            self.room_open_nonce = uuid.uuid4().hex
+            write_json(RUNTIME/'control-room-request.json', dict(nonce=self.room_open_nonce, page=page))
+        nonce = self.room_open_nonce
         self.room_processes=[p for p in self.room_processes if p.poll() is None]
         if not self.room_processes:
-            command=[str(Path(sys.executable).with_name('pythonw.exe')),str(APP_DIR/'control_room.py')]
+            command=[str(Path(sys.executable).with_name('pythonw.exe')),str(APP_DIR/'control_room.py'),'--bridge-request']
             if page:command+=['--page',page]
             self.room_processes.append(subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW))
         user=ctypes.WinDLL('user32')
         for process in self.room_processes:
             user.AllowSetForegroundWindow(process.pid)
-        self.root.after(1800,lambda:self.verify_room(nonce,page,retry))
+        # Tk, fonts and the scaled artwork must initialize before the first
+        # visible heartbeat. Poll without interrupting an in-flight cold start.
+        deadline = time.monotonic() + 10
+        self.root.after(350, lambda: self.verify_room(nonce, page, retry, deadline))
 
-    def verify_room(self,nonce,page,retried):
+    def verify_room(self,nonce,page,retried,deadline):
         if self.closing or nonce!=self.room_open_nonce:
             return
         state=control.read_json(RUNTIME/'control-room-heartbeat.json')
-        if state.get('nonce')==nonce and (state.get('visible') or state.get('closed_by_user')) and time.time()-state.get('updated_at',0)<3:
+        if state.get('nonce') == nonce and (
+                state.get('closed_by_user') or
+                (state.get('visible') and time.time() - state.get('updated_at', 0) < 3)):
             self.update(control_room_error=None)
             return
+        if time.monotonic() < deadline:
+            self.root.after(350, lambda: self.verify_room(nonce, page, retried, deadline))
+            return
+        latest = control.read_json(RUNTIME/'control-room-request.json').get('nonce')
+        if latest and latest != nonce:
+            return  # A newer direct open owns the window now.
         logging.warning('Control room did not acknowledge visible wake: %s',state)
         if not retried:
             self.close_room()
@@ -478,8 +490,10 @@ class Bridge:
                     return
                 self.next_manual_reconnect = time.monotonic() + 3
                 intent['replace_helper'] = bool(replace)
+                intent['trigger_vk'] = settings.parse_hotkey(self.state.get('hotkey', 'F8'))[2]
             self.busy = True
-            self.update(phase='preparing', native_switch_confirmed=False, pending_switch_notice=None)
+            self.update(phase='connecting_on_press' if intent else 'preparing',
+                        native_switch_confirmed=False, pending_switch_notice=None)
         threading.Thread(target=self.worker, args=(action, command_id, intent), daemon=True).start()
 
     def queue_switch(self, action, command_id):
@@ -547,6 +561,9 @@ class Bridge:
             if action:
                 result['worker_total_ms'] = round((time.perf_counter()-worker_started)*1000, 1)
                 result['last_switch_failure'] = None
+                if intent:
+                    logging.info('First connection foreground: requested=%s completed=%s',
+                                 intent['hwnd'], native.Windows().user32.GetForegroundWindow())
             self.progress_path = None
             self.update(phase="idle", connection_state="ready", target_form=None, error=None,
                         control_details=None, stage=None, **result)
@@ -813,12 +830,17 @@ def main():
                     def report(**data):
                         path = RUNTIME / ('progress-'+token+'.json')
                         write_json(path, control.read_json(path) | data | {'token':token})
+                    setup_started = time.perf_counter()
                     if action is None or request.get('intent') or not background.owned_window():
                         report(stage='background_page')
                         background.prepare(intent=request.get('intent') if action else None)
+                    page_ready = time.perf_counter()
                     if not action:
                         report(stage='cg_player')
                     ensure_cg()
+                    if request.get('intent'):
+                        logging.info('First connection: background_page_ms=%.0f cg_ready_ms=%.0f',
+                                     (page_ready - setup_started) * 1000, (time.perf_counter() - page_ready) * 1000)
                     result = transition(action, report) if action else {'form': native.selected_form(refresh=False)}
                     print(json.dumps(dict(job=request['job'],result=result),ensure_ascii=False),flush=True)
                 except Exception as error:

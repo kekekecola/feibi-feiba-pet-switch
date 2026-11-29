@@ -55,7 +55,7 @@ def read(name):
 
 
 class ControlRoom:
-    def __init__(self, page=None):
+    def __init__(self, page=None, request=None):
         gdi=ctypes.WinDLL('gdi32')
         gdi.AddFontResourceExW.argtypes=[ctypes.c_wchar_p,ctypes.c_uint,ctypes.c_void_p]
         gdi.AddFontResourceExW('C:/Windows/Fonts/SIMYOU.TTF',0x10,None)
@@ -97,7 +97,7 @@ class ControlRoom:
         self.busy = False
         self.closed = False
         self.dismissed = False
-        self.last_request = read('control-room-request.json').get('nonce')
+        self.last_request = request
         self.last_snapshot = None
         self.children = []
         self.drag = None
@@ -384,8 +384,10 @@ class ControlRoom:
         self.round(255,232,45,45,18,'#EDF5EF')
         self.text(278,255,'✓' if ready else '·',25,C['green'] if ready else C['muted'],anchor='center',latin=True)
         self.text(318,230,tray.status_label(state),25,bold=True)
-        if state.get('connection_state') == 'awaiting_helper':
-            self.text(318,271,'请在 Codex 前台按 F8 连接一次。',15,C['muted'],width=310)
+        if state.get('phase') == 'connecting_on_press':
+            self.text(318,271,'正在准备后台窗口和宠物页面。',15,C['muted'],width=310)
+        elif state.get('connection_state') == 'awaiting_helper':
+            self.text(318,271,'请在 Codex 前台按 '+state.get('hotkey','F8')+' 连接一次。',15,C['muted'],width=310)
         elif state.get('pending_switch'):
             self.text(318,271,'本次请求正在等待连接',15,C['muted'])
         elif state.get('pending_switch_notice'):
@@ -404,8 +406,10 @@ class ControlRoom:
             self.text(255,y,label,18,C['muted']);self.text(632,y,value,19,anchor='ne')
             if i<3:self.c.create_line(255,y+34,633,y+34,fill='#F0EAF5')
         self.button(232,582,170,43,'刷新状态',self.draw)
+        if state.get('phase') == 'connecting_on_press':
+            return
         if state.get('connection_state') in ('awaiting_helper', 'disconnected'):
-            self.text(436,591,'回到 Codex 后按 F8',17,C['muted'])
+            self.text(436,591,'回到 Codex 后按 '+state.get('hotkey','F8'),17,C['muted'])
             return
         target = {'feibi':'take-off','feiba':'put-on'}.get(state.get('form'), 'toggle')
         action_label = '戴帽 · 菲比' if target == 'put-on' else '摘帽 · 菲八'
@@ -555,16 +559,17 @@ class ControlRoom:
         user.GetAncestor.argtypes=[wintypes.HWND,wintypes.UINT];user.GetAncestor.restype=wintypes.HWND
         user.IsWindowVisible.argtypes=[wintypes.HWND]
         hwnd=user.GetAncestor(self.root.winfo_id(),2)
-        target=DATA/'control-room-heartbeat.json';temp=target.with_suffix('.tmp')
-        temp.write_text(json.dumps(dict(pid=os.getpid(),hwnd=hwnd,visible=bool(user.IsWindowVisible(hwnd)),nonce=self.last_request,closed_by_user=self.dismissed,updated_at=time.time())),encoding='utf-8')
-        os.replace(temp,target)
+        write_room_json('control-room-heartbeat.json', dict(
+            pid=os.getpid(), hwnd=hwnd, visible=bool(user.IsWindowVisible(hwnd)),
+            nonce=self.last_request, closed_by_user=self.dismissed, updated_at=time.time()))
 
     def tick(self):
         try:
             if self.resizing and not ctypes.WinDLL('user32').GetAsyncKeyState(1)&0x8000:
                 self.drag_end()
             self.tick_once()
-            self.heartbeat()
+            if not self.closed:
+                self.heartbeat()
         except Exception:
             logging.exception('Control room wake/refresh failed; polling retained')
         finally:
@@ -582,13 +587,13 @@ class ControlRoom:
             self.bridge_pid=state.get('pid')
         request=read('control-room-request.json')
         if request.get('nonce') and request['nonce']!=self.last_request:
-            self.last_request=request['nonce']
             page=request.get('page')
             if page:
                 self.tab={'hotkeys':0,'status':1,'diagnostics':2}.get(page,0)
                 self.detail=False
                 self.draw()
             self.show()
+            self.last_request=request['nonce']
         if self.root.state() != 'withdrawn':
             self.update_connection_badge(state)
         if self.root.state()!='withdrawn' and self.tab!=0 and not self.detail and not self.busy and not self.resizing:
@@ -610,28 +615,43 @@ class ControlRoom:
         self.root.after(600,lambda:capture(0))
 
 
-def send_open(page=None):
+def write_room_json(name, data):
     DATA.mkdir(parents=True,exist_ok=True)
-    target=DATA/'control-room-request.json'
-    temporary=target.with_suffix('.'+uuid.uuid4().hex+'.tmp')
-    temporary.write_text(json.dumps({'nonce':uuid.uuid4().hex,'page':page}),encoding='utf-8')
-    os.replace(temporary,target)
+    target = DATA / name
+    temporary = target.with_suffix('.' + uuid.uuid4().hex + '.tmp')
+    try:
+        temporary.write_text(json.dumps(data), encoding='utf-8')
+        for attempt in range(4):
+            try:
+                os.replace(temporary, target)
+                return
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(.015 * (attempt + 1))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
-def run(page=None,capture=False):
+def run(page=None,capture=False,bridge_request=False):
     user=ctypes.WinDLL('user32');user.SetProcessDpiAwarenessContext.argtypes=[ctypes.c_void_p];user.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     kernel=ctypes.WinDLL('kernel32',use_last_error=True)
     kernel.CreateMutexW.argtypes=[ctypes.c_void_p,wintypes.BOOL,wintypes.LPCWSTR];kernel.CreateMutexW.restype=wintypes.HANDLE
     kernel.CloseHandle.argtypes=[wintypes.HANDLE]
     name='FeibiControlRoom_'+hashlib.sha256(str(DATA.resolve()).casefold().encode()).hexdigest()[:24]
+    # A bridge-launched contender for the mutex must preserve the request
+    # already published by the bridge, even when a standalone room owns it.
+    if not bridge_request:
+        write_room_json('control-room-request.json', dict(nonce=uuid.uuid4().hex, page=page))
     ctypes.set_last_error(0)
     handle=kernel.CreateMutexW(None,False,name)
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
     if ctypes.get_last_error()==183:
-        kernel.CloseHandle(handle);send_open(page);return
+        kernel.CloseHandle(handle);return
     try:
-        room=ControlRoom(page)
+        request = read('control-room-request.json')
+        room = ControlRoom(request.get('page', page), request.get('nonce'))
         if capture:
             room.capture_all()
         room.root.mainloop()
@@ -644,9 +664,9 @@ if __name__=='__main__':
     from logging.handlers import RotatingFileHandler
     DATA.mkdir(parents=True,exist_ok=True)
     logging.basicConfig(handlers=[RotatingFileHandler(DATA/'control-room.log',maxBytes=512000,backupCount=1,encoding='utf-8')],level=logging.INFO)
-    parser=argparse.ArgumentParser();parser.add_argument('--capture-all',action='store_true');parser.add_argument('--page',choices=('hotkeys','status','diagnostics'));args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--capture-all',action='store_true');parser.add_argument('--page',choices=('hotkeys','status','diagnostics'));parser.add_argument('--bridge-request',action='store_true');args=parser.parse_args()
     try:
-        run(args.page,args.capture_all)
+        run(args.page,args.capture_all,args.bridge_request)
     except Exception:
         logging.exception('Control room failed')
         raise

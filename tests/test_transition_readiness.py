@@ -165,10 +165,50 @@ class TransitionReadinessTests(unittest.TestCase):
         helper = SimpleNamespace(hwnd=11)
         missing = msaa_controls.PetControlsError(['菲比啾比', '菲八啾比'], [], {})
         card = object()
-        with patch.object(background.native,'automation'), patch.object(background,'setup_control',return_value=None), \
+        with patch.object(background.native,'automation'), patch.object(background,'find_setup_route',return_value=(None, None)), \
              patch.object(background.msaa_controls,'pet_actions',side_effect=[missing,missing,{'feibi':card}]) as read:
             self.assertIs(background._finish_prepare(helper,'feibi'),card)
         self.assertEqual([call.args[0] for call in read.call_args_list], [11,11,11])
+
+    def test_setup_snapshot_prioritizes_settings_and_refuses_ambiguous_entries(self):
+        from uiautomation.uiautomation import _AutomationClient
+
+        root, auto = Mock(), Mock()
+        auto.ControlType = SimpleNamespace(MenuItemControl=50011, ButtonControl=50000,
+                                           HyperlinkControl=50005, TabItemControl=50019)
+        nodes = [SimpleNamespace(CachedControlType=50000, CachedName='profile'),
+                 SimpleNamespace(CachedControlType=50011, CachedName='settings')]
+        snapshot = Mock(Length=len(nodes))
+        snapshot.GetElement.side_effect = nodes.__getitem__
+        root.Element.FindAllBuildCache.return_value = snapshot
+        auto.Control.CreateControlFromElement.side_effect = lambda node: node
+        with patch.object(background.native, 'automation', return_value=auto), \
+             patch.object(background.ui_labels, 'pattern', side_effect=lambda key: '^' + key + '$'), \
+             patch.object(_AutomationClient, 'instance'):
+            args = (root, ('pets', 'settings', 'profile'))
+            self.assertEqual(background.find_setup_route(*args), ('settings', nodes[1]))
+            root.Element.FindAllBuildCache.assert_called_once()
+            nodes.append(SimpleNamespace(CachedControlType=50000, CachedName='settings'))
+            snapshot.Length = len(nodes)
+            with self.assertRaisesRegex(RuntimeError, '不唯一'):
+                background.find_setup_route(*args)
+
+    def test_setup_uses_matched_child_and_recovers_if_provider_replaces_it(self):
+        from comtypes import COMError
+
+        control, accessible = Mock(), Mock()
+        legacy = control.GetPattern.return_value
+        legacy.Role, legacy.Name, legacy.DefaultAction, legacy.ChildId = 43, '设置', 'click', 3
+        legacy.GetIAccessible.return_value = accessible
+        helper = SimpleNamespace(hwnd=11)
+        with patch.object(background.native, 'automation'), \
+             patch.object(background.ui_labels, 'pattern', return_value='^设置$'), \
+             patch.object(background.msaa_controls, 'semantic_action') as fallback:
+            self.assertEqual(background.setup_action(control, helper, 'settings'), (accessible, 3))
+            fallback.assert_not_called()
+            legacy.GetIAccessible.side_effect = COMError(-2147220991, 'stale element', None)
+            self.assertIs(background.setup_action(control, helper, 'settings'), fallback.return_value)
+            self.assertEqual(fallback.call_args.args[0], helper.hwnd)
 
     def test_ambiguous_list_is_not_repaired_or_clicked(self):
         selector = background.BackgroundSelection.__new__(background.BackgroundSelection)

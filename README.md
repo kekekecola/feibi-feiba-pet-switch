@@ -1,15 +1,15 @@
 # 菲比啾比 / 菲八啾比 Codex 桌宠 · F8 戴帽与摘帽切换
 
-v1.6.17 恢复原生 F8 切换。已有连接时直接换装；首次或连接失效时，回到 Codex 前台按一次 F8。助手只在这次按键后尝试创建后台连接，期间可能短暂打开并收起文件菜单。若 Codex 激活了新窗口，连接结束后会在焦点仍属于该窗口时回到原页面。失败后暂停，等下一次主动按键。F8 保持注册，更新仍由用户下载新版后运行「更新程序.cmd」。
+已有连接时，按 F8 直接换装。首次使用或连接失效时，在 Codex 主窗口按一次 F8，等待连接和换装完成。期间可能短暂打开文件菜单或激活辅助窗口。切换器在焦点仍属于新窗口时将焦点还给主窗口。失败后等待下次主动按键。F8 保持注册。程序只手动更新，下载新版 Windows 安装包，解压后运行「更新程序.cmd」。
 
 
-v1.6.13 缩短 CG 命令等待，改进诊断，并加入默认关闭的省内存模式。打开托盘控制室的「更新与诊断」即可开启。闲置 5 分钟释放辅助窗口，下次按快捷键重新准备。
+v1.6.13 缩短 CG 命令等待，改进诊断，并加入默认关闭的省内存模式。打开托盘控制室的「更新与诊断」即可开启。当前版本闲置 5 分钟后释放预热工作进程，保留辅助窗口供下次切换复用。
 
-v1.6.12 区分「快捷键已注册」和「可以切换」。恢复后台期间按 F8 最多保留一次请求，12 秒内连接成功且宠物选择未变时执行。主窗口最小化且后台页缺失时，打开 Codex 后会自动继续连接。
+v1.6.12 区分「快捷键已注册」和「可以切换」。恢复后台期间最多保留一次切换请求。当前版本缺少辅助连接时，恢复 Codex 主窗口后按一次 F8 发起连接。
 
 v1.6.11 修复升级后后台卡片加载较慢造成的 F8 失败。检测到旧辅助页未就绪时先恢复并等待列表，继续使用原宠物和绑定。
 
-从 v1.6.9 起，程序更新与首次宠物安装分开。已有切换器时，直接用托盘「检查更新」，或解压新版后双击「更新程序.cmd」。旧用户即使点「安装.cmd」，也会自动走仅更新程序的路径。继续使用宠物库中现有的两只。
+从 v1.6.9 起，程序更新与首次宠物安装分开。已有切换器时，左键打开托盘控制室，从「更新与诊断」进入下载页，解压新版后双击「更新程序.cmd」。升级沿用宠物库中现有的两只和原有绑定。
 
 v1.6.8 修复部分客户端 CG 播放后没有换形态的问题。恢复默认辅助窗口布局，重新核验控件，原生选择确认后才开始变形动画。切换失败可在控制室查看诊断。
 
@@ -53,7 +53,7 @@ v1.4.0将公开宠物图集统一为PNG兼容入口，每只仅保留一个图�
 
 An unofficial Windows companion project featuring **Feibi Jiubi (菲比啾比)** and **Feiba Jiubi (菲八啾比)**. Press F8 to switch between the two native pets through transparent hat-removal or hat-wearing animations. Includes both pet sprite sheets, the transition player, background switching bridge, installer, and optional chat-control skill. Animation size follows the native pet size and display DPI. Requires Python 3.11+ and a compatible Codex desktop client; not a standalone EXE. See the installation steps, safeguards, limitations, and license below before use.
 
-Version 1.2 adds a native Windows tray icon, local diagnostics, configurable live hotkeys, reduced redundant UI traversal, and opt-in verified stable-release updates with version staging and startup rollback.
+Updates are manual. Download the Windows ZIP from the latest release, extract it and run `更新程序.cmd`. The installer preserves the existing pet pair, role bindings and settings.
 
 | 摘帽 | 戴帽 |
 | --- | --- |
@@ -65,13 +65,13 @@ GIF 是动画预览；实际过渡使用 PNG 逐像素透明叠层。正式常�
 
 ### v1.3.0 托盘界面改进
 
-托盘改为菲比啾比透明头像，适配多种缩放。右键菜单顶部显示版本、当前形态和快捷键；切换按钮根据当前形态显示戴帽或摘帽，切换中不可重复触发。设置、状态与诊断、日志、更新与帮助分组显示，退出明确提示停用快捷键。诊断窗口优先展示易读状态，原始字段保留在详情页。
+v1.3.0 引入了适配多种缩放的菲比啾比透明托盘头像。当前版本的换装按钮、设置和诊断在托盘控制室内，右键菜单提供退出入口。
 
-### v1.2.0 托盘、快捷键、提速与自动更新
+### 托盘、快捷键与手动更新
 
 请始终使用上方“最新版本下载”。下方版本段落是功能与更新说明，无需依次安装。
 
-- 系统托盘显示准备、切换、重连或异常状态。右键托盘可切换形态、打开本地诊断、设置快捷键、检查更新或退出。托盘可能被 Windows 放在折叠区。
+- 系统托盘显示准备、切换、重连或异常状态。左键打开控制室查看诊断、设置快捷键或打开发行页，右键可退出切换器。托盘可能被 Windows 放在折叠区。
 - 默认 F8，可在托盘设置中改成其他功能键或 `Ctrl+Alt+H` 等组合键，无须重启。注册失败时保留原绑定；重启时尝试恢复上次可用按键。F12 与 Windows 键组合不支持。
 - 去掉普通切换中重复的 MSAA 控件扫描，单次扫描只加载一次角色配置，并合并原生图像查找中的重复遍历；隔离进程与超时恢复保持。本机两次旧版样本为4.01/4.09秒，新版为3.66/3.33秒，平均约快14%，不是所有电脑的性能保证。
 - 需要升级时从 GitHub 下载新版安装包，解压并运行「更新程序.cmd」。安装器会校验包内素材，先暂存和准备依赖，再启用新版。新服务启动失败时可回滚。
@@ -94,7 +94,7 @@ GIF 是动画预览；实际过渡使用 PNG 逐像素透明叠层。正式常�
 
 1. 双击 `安装.cmd`，或在该目录运行 `py -3 install.py install`。
 2. 在客户端的设置中找到 Pets / 迷你界面和智能伙伴，刷新或重启客户端后选择 **菲比啾比** 或 **菲八啾比**，并显示原生宠物。
-3. 等待后台准备完成，按 **F8**。菲比 → 摘帽 CG → 菲八；再次按下则戴帽返回。
+3. 在 Codex 主窗口按一次 **F8**，等待首次连接并播放换装动画。菲比摘帽后变为菲八，再按一次戴帽返回。
 4. 宠物大小继续在客户端设置里调整，CG 跟随实际原生尺寸与屏幕缩放。
 
 安装会创建本项目的 `.venv`、将两只宠物复制到 `$CODEX_HOME/pets`（未设置时为 `~/.codex/pets`），并注册当前用户的登录任务 `FeibiFeibaPetSwitch`。同名旧宠物会先复制到 `pet-backups` 备份。计划任务只启动切换服务，不启动客户端。安装后不要移动目录；移动后需要重新安装以更新任务路径。
@@ -119,7 +119,7 @@ GIF 是动画预览；实际过渡使用 PNG 逐像素透明叠层。正式常�
 
 ## 没有什么 / 不保证什么
 
-- **没有原生宠物右键“摘帽 / 戴帽”菜单。** 可通过可配置的全局快捷键、托盘菜单、命令行和可选 skill 触发。
+- **没有原生宠物右键“摘帽 / 戴帽”菜单。** 可通过全局快捷键、托盘控制室的「伙伴状态」、命令行或可选 skill 触发。
 - 没有修改、注入或补丁化客户端程序；这是依赖 UI Automation / MSAA 的非官方外部辅助工具，**不是 OpenAI 官方受支持的切换 API**。
 - 没有一键 EXE，也没有捆绑 Python 解释器；第一次安装需 Python 和联网。尚未在全新电脑完整验证安装流程。
 - 不支持 macOS、Linux、浏览器版或移动版；F8 被其他软件占用时不能注册。某些笔记本需 `Fn+F8`。
@@ -154,7 +154,7 @@ ID 可在你自己的 `~/.codex/config.toml` 的 `[desktop]` 中读取 `selected
 
 `result=completed` 才代表完成；失败后先查询状态。`in_progress` 表示已开始，不要重复发送 toggle。健康状态应为 `phase=idle`、`connection_state=ready`、`hotkey_registered=true`；完成切换还应有 `native_switch_confirmed=true`、`native_visible=true` 和 `cg_visible=false`。
 
-可把 `skills/feibi-hat-switch` 复制到自己的 Codex skills 目录，并将环境变量 `FEIBI_PET_SWITCH_HOME` 设置为本项目解压目录，即可用 `$feibi-hat-switch 摘帽 / 戴帽 / 查询状态`。可选 skill 不会随安装器自动装入你的个人技能目录。
+可把 `skills/feibi-hat-switch` 复制到自己的 Codex skills 目录，并将环境变量 `FEIBI_PET_SWITCH_HOME` 设置为切换器安装根目录（版本化安装选择含 `current.json` 和 `launcher.py` 的目录），即可用 `$feibi-hat-switch 摘帽 / 戴帽 / 查询状态`。可选 skill 不会随安装器自动装入你的个人技能目录。
 
 ## 开发和验证
 

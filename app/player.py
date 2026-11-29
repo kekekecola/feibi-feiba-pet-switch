@@ -165,7 +165,11 @@ class LayeredRenderer:
                       | 0x00080000 | 0x08000000 | 0x80 | 0x20)
 
     def show(self):
-        self.user32.ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
+        # Unlike ShowWindow's first call, SetWindowPos does not take the
+        # launcher's default show/activation state from STARTUPINFO.
+        flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0040
+        if not self.user32.SetWindowPos(self.hwnd, None, 0, 0, 0, 0, flags):
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def hide(self):
         self.user32.ShowWindow(self.hwnd, 0)
@@ -819,6 +823,10 @@ def main() -> int:
         enable_dpi_awareness()
         root = tk.Tk()
         root.withdraw()
+        if not arguments.preview:
+            # Tk can create its top-level wrapper before the renderer applies
+            # WS_EX_NOACTIVATE. Keep the CG-only window keyboard-ineligible.
+            root.attributes("-disabled", True)
         player = Player(root, preview=arguments.preview)
         if arguments.preview:
             root.deiconify()
