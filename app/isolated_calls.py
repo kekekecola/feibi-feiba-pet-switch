@@ -3,6 +3,7 @@ import subprocess
 import json
 import queue
 import threading
+import time
 import uuid
 
 
@@ -10,6 +11,10 @@ class WorkerError(RuntimeError):
     def __init__(self, message, details=None):
         super().__init__(message)
         self.details = details
+
+
+class ClientClosed(WorkerError):
+    pass
 
 
 class WarmWorker:
@@ -27,7 +32,7 @@ class WarmWorker:
             for stream in (process.stdin, process.stdout):
                 stream.close()
 
-    def start(self):
+    def start(self, cancelled=None):
         if self.process and self.process.poll() is None:
             return
         self.close()
@@ -45,17 +50,33 @@ class WarmWorker:
             finally:
                 messages.put({'transport_error':'工作进程已退出'})
         threading.Thread(target=read, daemon=True).start()
-        message = self.messages.get(timeout=8)
+        message = self.receive(8, cancelled)
         if message != {'ready':True}:
             raise WorkerError('工作进程初始化失败')
 
-    def run(self, action, progress_token, timeout, intent=None):
+    def receive(self, timeout, cancelled):
+        if cancelled is None:
+            return self.messages.get(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancelled():
+                raise ClientClosed('Codex 主窗口已关闭，已结束本次切换。')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise queue.Empty
+            try:
+                return self.messages.get(timeout=min(remaining, .5))
+            except queue.Empty:
+                continue
+
+    def run(self, action, progress_token, timeout, intent=None, cg_prestarted=False, cancelled=None):
         try:
-            self.start()
+            self.start(cancelled)
             job = uuid.uuid4().hex
-            self.process.stdin.write(json.dumps(dict(job=job, action=action, token=progress_token, intent=intent))+'\n')
+            self.process.stdin.write(json.dumps(dict(job=job, action=action, token=progress_token,
+                                                    intent=intent, cg_prestarted=cg_prestarted))+'\n')
             self.process.stdin.flush()
-            message = self.messages.get(timeout=timeout)
+            message = self.receive(timeout, cancelled)
             if message.get('job') != job:
                 raise WorkerError(message.get('transport_error','工作进程回执不匹配'))
             if message.get('error'):

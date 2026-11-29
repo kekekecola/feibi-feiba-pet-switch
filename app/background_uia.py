@@ -40,7 +40,7 @@ def api():
     return windows, setter
 
 
-def owned_window():
+def owned_window(recover=True):
     global _next_recovery_scan
     windows, _ = api()
     try:
@@ -49,7 +49,7 @@ def owned_window():
     except (OSError,ValueError):
         state={}
     existing=window_from_state(windows,state)
-    if existing:
+    if existing or not recover:
         return existing
     if time.monotonic()<_next_recovery_scan:
         return None
@@ -132,11 +132,23 @@ def click_background(control, window):
     """Deliver pointer messages to the matched renderer without cursor/focus input."""
     windows, _ = api()
     u = windows.user32
-    live = window_from_state(windows, {'hwnd':window.hwnd, 'pid':window.pid})
-    if not live or live.rect[2] >= u.GetSystemMetrics(76) or not live.exstyle & 0x08000000:
+    identity = {'hwnd': window.hwnd, 'pid': window.pid}
+    live = window_from_state(windows, identity)
+    required = 0x08000000 | 0x20
+
+    def parked(window):
+        return window.rect[2] < u.GetSystemMetrics(76) and window.exstyle & required == required
+
+    if live and u.GetForegroundWindow() != live.hwnd and not parked(live):
+        invisible(live, alpha=1)
+        live = window_from_state(windows, identity)
+    if not live or not parked(live) or u.GetForegroundWindow() == live.hwnd:
         raise RuntimeError('只允许操作已停放的后台设置控件。')
     bounds = control.BoundingRectangle
     x, y = (bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2
+    left, top, right, bottom = live.rect
+    if not (left <= x < right and top <= y < bottom):
+        raise RuntimeError('后台导航入口已移出辅助窗口。')
     candidates = []
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def visit(hwnd, _):
@@ -303,12 +315,14 @@ def wait_for_setup_menu(windows, root, intent):
 
 
 def provision(intent):
+    started = time.perf_counter()
     windows, _ = api()
     user = windows.user32
     if not same_foreground(windows, intent) or time.monotonic() - intent['captured'] > 10:
         raise RuntimeError('首次连接时请在 Codex 前台按 F8。')
     root = native.automation().ControlFromHandle(intent['hwnd'])
     pattern, intent = wait_for_setup_menu(windows, root, intent)
+    input_ready = time.perf_counter()
     lease = intent | {'expires':time.time()+65}
     MENU_LEASE.write_text(json.dumps(lease), encoding='utf-8')
     found = []
@@ -348,6 +362,7 @@ def provision(intent):
             raise RuntimeError('检测到后续输入，已取消本次连接。')
         watcher = threading.Thread(target=catch_window, daemon=True)
         watcher.start()
+        menu_ready = time.perf_counter()
         invoke_background(menu)
         stop.wait(4)
         if not found:
@@ -358,6 +373,9 @@ def provision(intent):
             watcher.join(timeout=.4)
         if not found:
             cleanup_connection_menu()
+    logging.info('Connection window: input_and_menu_ready_ms=%.0f new_window_entry_ms=%.0f new_window_parked_ms=%.0f',
+                 (input_ready - started) * 1000, (menu_ready - input_ready) * 1000,
+                 (time.perf_counter() - menu_ready) * 1000)
     return found[0]
 
 
@@ -388,8 +406,8 @@ def prepare(intent=None):
 
         def watch_user():
             while not stop.wait(.025):
+                return_focus()
                 if input_tick(user) != original_input:
-                    return_focus()
                     break
 
         watcher = threading.Thread(target=watch_user, daemon=True)
@@ -473,43 +491,71 @@ def setup_action(control, helper, key):
 
 
 def navigate_setup(control, helper, key, destination):
-    """One semantic action, observed result, then one setup-only message fallback."""
+    """Navigate on the parked window and return the observed destination."""
+    from comtypes import COMError
+    started = time.perf_counter()
+    parked_attempted = False
     if key == 'profile':
         expand = control.GetPattern(native.automation().PatternId.ExpandCollapsePattern)
         if expand:
             try:
                 if expand.ExpandCollapseState == 0:
                     expand.Expand(waitTime=0)
-                next_control = destination()
+                next_control = destination(.75)
+                if next_control is None and expand.ExpandCollapseState == 1:
+                    next_control = destination(2.25)
+                    if next_control is None:
+                        raise RuntimeError('后台个人资料菜单已打开，设置入口尚未出现。')
                 if next_control is not None:
+                    logging.info('Connection navigation: profile expanded in %.0f ms',
+                                 (time.perf_counter() - started) * 1000)
                     return next_control
-                if expand.ExpandCollapseState == 1:
-                    raise RuntimeError('后台个人资料菜单已打开，设置入口尚未出现。')
-            except RuntimeError:
-                raise
-            except Exception:
+            except (COMError, OSError):
                 logging.debug('Profile expansion unavailable on owned helper', exc_info=True)
-    try:
-        msaa_controls.execute(setup_action(control, helper, key))
-    except Exception:
+                expand = None
+        if not expand or expand.ExpandCollapseState == 0:
+            try:
+                click_background(control, helper)
+            except (COMError, OSError, RuntimeError) as error:
+                logging.info('Connection navigation: parked profile entry unavailable (%s)', error)
+            else:
+                parked_attempted = True
+                next_control = destination(1)
+                if next_control is None and expand and expand.ExpandCollapseState == 1:
+                    next_control = destination(2)
+                    if next_control is None:
+                        raise RuntimeError('后台个人资料菜单已打开，设置入口尚未出现。')
+                if next_control is not None:
+                    logging.info('Connection navigation: profile via parked window in %.0f ms',
+                                 (time.perf_counter() - started) * 1000)
+                    return next_control
+    methods = ('UIA', 'MSAA') if key == 'settings' else ('MSAA', 'UIA')
+    for method in methods:
         try:
-            invoke_background(control)
+            if method == 'UIA':
+                invoke_background(control)
+            else:
+                msaa_controls.execute(setup_action(control, helper, key))
+            break
         except Exception:
-            logging.warning('Setup navigation pattern unavailable: %s', key)
-            click_background(control, helper)
-            next_control = destination()
-            if next_control is None:
-                raise RuntimeError('后台导航没有响应：' + key)
-            return next_control
-    next_control = destination()
-    if next_control is not None:
-        return next_control
+            logging.debug('Setup navigation %s unavailable: %s', method, key, exc_info=True)
+    else:
+        if parked_attempted:
+            raise RuntimeError('后台个人资料菜单没有响应。')
+        click_background(control, helper)
+        method = 'parked window'
+    next_control = destination(3)
     # Some providers advertise an action which is a no-op. Do not double-toggle
     # an already-open menu; re-observe the destination before sending messages.
-    click_background(control, helper)
-    next_control = destination()
+    if next_control is None and not parked_attempted and method != 'parked window':
+        logging.info('Connection navigation: %s %s did not reach the destination in %.0f ms',
+                     key, method, (time.perf_counter() - started) * 1000)
+        click_background(control, helper)
+        method = 'parked window fallback'
+        next_control = destination(3)
     if next_control is None:
         raise RuntimeError('后台导航没有响应：' + key)
+    logging.info('Connection navigation: %s via %s in %.0f ms', key, method, (time.perf_counter() - started) * 1000)
     return next_control
 
 
@@ -546,6 +592,8 @@ def finish_prepare(helper, target=None, allow_created_foreground=False):
     user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
     try:
+        if allow_created_foreground:
+            return _finish_prepare(helper, target, fresh_helper=True)
         return _finish_prepare(helper, target)
     finally:
         try:
@@ -554,12 +602,18 @@ def finish_prepare(helper, target=None, allow_created_foreground=False):
             user.EnableWindow(helper.hwnd, False)
 
 
-def _finish_prepare(helper, target=None):
+def _finish_prepare(helper, target=None, fresh_helper=False):
     r = native.automation().ControlFromHandle(helper.hwnd)
     # New windows may asynchronously restore the settings route. Wait for a
     # usable route rather than treating its temporary blank tree as menu failure.
-    deadline = time.monotonic() + 10
+    started = time.monotonic()
+    deadline = started + 10
     while True:
+        route, control = (find_setup_route(r, ('pets', 'settings', 'profile')) if fresh_helper else (None, None))
+        # A new window that already exposes navigation can go straight to it.
+        # If it restores Pets or only exposes MSAA, retain the full card check.
+        if route in ('settings', 'profile'):
+            break
         try:
             actions = msaa_controls.pet_actions(helper.hwnd, native.PET_NAMES)
             if target:
@@ -568,18 +622,21 @@ def _finish_prepare(helper, target=None):
         except RuntimeError as error:
             if ambiguous_cards(error):
                 raise
-        route, control = find_setup_route(r, ('pets', 'settings', 'profile'))
+        if not fresh_helper:
+            route, control = find_setup_route(r, ('pets', 'settings', 'profile'))
         if control is not None:
             break
         if time.monotonic() >= deadline:
             raise RuntimeError('辅助 GPT 窗口尚未加载完成。')
         time.sleep(.15)
+    logging.info('Connection route: %s discovered in %.0f ms', route, (time.monotonic() - started) * 1000)
     if route == 'profile':
-        control = navigate_setup(control, helper, 'profile', lambda: setup_control(r, 'settings', 3))
+        control = navigate_setup(control, helper, 'profile', lambda timeout: setup_control(r, 'settings', timeout))
         route = 'settings'
     if route == 'settings':
-        control = navigate_setup(control, helper, 'settings', lambda: setup_control(r, 'pets', 3))
+        control = navigate_setup(control, helper, 'settings', lambda timeout: setup_control(r, 'pets', timeout))
     section = control
+    pet_page_started = time.monotonic()
     try:
         msaa_controls.execute(setup_action(section, helper, 'pets'))
     except Exception:
@@ -594,8 +651,11 @@ def _finish_prepare(helper, target=None):
         section = setup_control(r, 'pets')
         if section is None:
             raise
+        logging.info('Connection navigation: pet cards unavailable after %.0f ms, retrying on the parked window',
+                     (time.monotonic() - pet_page_started) * 1000)
         click_background(section, helper)
         actions = wait_for_pet_actions(helper.hwnd, 5)
+    logging.info('Connection navigation: pet cards ready in %.0f ms', (time.monotonic() - pet_page_started) * 1000)
     if target:
         return actions[target]
     return {"prepared": True, "hwnd": helper.hwnd, "reused": False}
@@ -681,19 +741,23 @@ class BackgroundSelection:
         release_helper_focus()
 
 
-def release_helper_focus():
+def release_helper_focus(helper=None):
     """Keep only the owned helper off screen; never activate a user window."""
     windows, _ = api()
-    helper = owned_window()
+    if helper is None:
+        helper = owned_window(recover=False)
     if helper and (helper.rect[2] >= windows.user32.GetSystemMetrics(76)
                    or helper.exstyle & 0x8 or not helper.exstyle & 0x20):
         invisible(helper)
 
 
-def close():
-    window = owned_window()
+def close(window=None):
+    if window is None:
+        window = owned_window()
     if window:
         windows, _ = api()
+        if not window_from_state(windows, {'hwnd': window.hwnd, 'pid': window.pid}):
+            return
         windows.user32.PostMessageW(window.hwnd, 0x0010, 0, 0)
         deadline = time.monotonic() + 2
         while windows.user32.IsWindow(window.hwnd) and time.monotonic() < deadline:

@@ -9,6 +9,7 @@ import argparse
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 from pathlib import Path
 import re
@@ -376,6 +377,7 @@ class Player:
         self.hotkey = None
         self.transition_after = None
         self.transition_index = 0
+        self.first_frame_shown_at = None
         self.hold_last = False
         self.hold_timeout = None
         self.dpi_override = None
@@ -539,6 +541,9 @@ class Player:
 
     def request(self, action: str, command_id: str | None = None, parameters: dict | None = None) -> None:
         parameters = parameters or {}
+        if action in ("hide", "quit") and parameters.get("recipient_pid") not in (None, os.getpid()):
+            self._ack(command_id, "cancelled", "播放器身份已变化。")
+            return
         if action == "quit":
             self._ack(command_id, "completed", "退出播放器")
             self.close()
@@ -628,6 +633,9 @@ class Player:
         self.transition_index = 0
         self.active_transition = self.transition if self.state.target == "feiba" else list(reversed(self.transition))
         if parameters.get("await_native") is True and cg_only and not self.preview:
+            # The first frame is already visible while native selection is confirmed.
+            self.transition_index = 1
+            self.first_frame_shown_at = time.monotonic()
             self.phase = "awaiting_native"
             self.transition_after = self.root.after(11000, self.cancel_transition)
         self._write_status()
@@ -639,6 +647,13 @@ class Player:
         self.transition_after = None
         if self.closed or self.phase != "transition":
             return
+        if self.first_frame_shown_at is not None:
+            elapsed_ms = (time.monotonic() - self.first_frame_shown_at) * 1000
+            remaining_ms = math.ceil(self.transition_delay - elapsed_ms)
+            if remaining_ms > 0:
+                self.transition_after = self.root.after(remaining_ms, self._advance_transition)
+                return
+            self.first_frame_shown_at = None
         self._refresh_size_once()
         if self.transition_index >= len(self.active_transition):
             self.state.complete()
@@ -665,6 +680,7 @@ class Player:
         if self.transition_after:
             self.root.after_cancel(self.transition_after)
             self.transition_after = None
+        self.first_frame_shown_at = None
         self.state.cancel()
         self.phase = "idle"
         if self.preview:
@@ -835,7 +851,7 @@ def main() -> int:
     except Exception as error:
         logging.exception("Startup or runtime failed; hotkey_error=%s", error)
         write_json(RUNTIME / "status.json", {"running": False, "pid": os.getpid(), "phase": "error", "form": None, "target_form": None, "hotkey_registered": False, "hotkey_error": str(error), "updated_at": time.time()})
-        if root:
+        if root and arguments.preview:
             messagebox.showerror(TITLE, str(error), parent=root)
         return 1
     finally:

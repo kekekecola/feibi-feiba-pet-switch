@@ -18,13 +18,13 @@ class ReconnectReadinessTests(unittest.TestCase):
         service.busy = False
         service.closing = False
         service.pending_request = None
-        service.next_reconnect = 100
         service.next_manual_reconnect = 0
         service.next_health_check = 0
-        service.update_client_pid = None
-        service.update_client_session = None
+        service.connection_pid = None
+        service.main_missing_since = None
         service.last_activity = 0
         service.pool = Mock()
+        service.pool.process = None
         service.state = dict(running=True, form='feiba', phase='error',
                              connection_state='disconnected', hotkey_registered=True)
         service.update = Mock(side_effect=service.state.update)
@@ -39,22 +39,20 @@ class ReconnectReadinessTests(unittest.TestCase):
 
     def test_no_automatic_worker_at_start_or_after_restoring_without_helper(self):
         service = self.service()
-        service.next_reconnect = 0
         service.state['phase'] = 'starting'
         windows = Mock()
-        windows.main.return_value = SimpleNamespace(hwnd=11, pid=42)
-        windows.user32.IsIconic.side_effect = [True, False]
+        windows.has_primary_window.return_value = True
         with patch.object(bridge.native, 'Windows', return_value=windows), \
-             patch.object(bridge.background, 'owned_window', return_value=None), \
-             patch.object(bridge.recovery_journal, 'JOURNAL') as journal, \
+             patch.object(bridge.background, 'owned_window', return_value=None) as owned, \
+             patch.object(bridge.control, 'status', return_value={}), \
              patch.object(bridge.threading, 'Thread') as thread:
-            journal.exists.return_value = False
-            service.reconnect_if_needed()
+            service.refresh_connection()
             self.assertEqual(service.state['connection_state'], 'awaiting_helper')
             service.next_health_check=0
-            service.reconnect_if_needed()
+            service.refresh_connection()
             self.assertEqual(service.state['connection_state'], 'awaiting_helper')
             thread.assert_not_called()
+            self.assertTrue(all(call.kwargs == {'recover': False} for call in owned.call_args_list))
             windows.user32.SetForegroundWindow.assert_not_called()
 
     def test_explicit_press_starts_only_one_connection_attempt(self):
@@ -83,9 +81,12 @@ class ReconnectReadinessTests(unittest.TestCase):
 
     def test_background_does_not_retry_after_failure(self):
         service = self.service()
-        service.next_reconnect = 0
-        with patch.object(bridge.threading, 'Thread') as thread:
-            service.reconnect_if_needed()
+        with patch.object(bridge.threading, 'Thread') as thread, \
+             patch.object(bridge.background, 'owned_window', return_value=None), \
+             patch.object(bridge.control, 'status', return_value={}), \
+             patch.object(bridge.native, 'Windows') as windows:
+            windows.return_value.has_primary_window.return_value = True
+            service.refresh_connection()
         thread.assert_not_called()
 
     def test_ready_releases_one_absolute_switch(self):
@@ -117,12 +118,12 @@ class ReconnectReadinessTests(unittest.TestCase):
     def test_memory_saving_releases_only_when_idle_and_dormant_does_not_reconnect(self):
         service = self.service()
         service.state.update(connection_state='ready', phase='idle', memory_saving=True)
-        service.next_reconnect = 0
         with patch.object(bridge.time, 'monotonic', return_value=301), \
              patch.object(bridge.recovery_journal, 'JOURNAL') as journal, \
              patch.object(bridge.threading, 'Thread') as thread, \
              patch.object(bridge.background, 'close') as close, \
-             patch.object(bridge.background, 'owned_window', return_value=None), \
+             patch.object(bridge.background, 'owned_window', return_value=SimpleNamespace(hwnd=11, pid=22)), \
+             patch.object(bridge.background, 'release_helper_focus'), \
              patch.object(bridge.native, 'Windows') as windows:
             journal.exists.return_value = False
             service.busy = True
@@ -134,15 +135,68 @@ class ReconnectReadinessTests(unittest.TestCase):
             close.assert_not_called()
             service.pool.close.assert_called_once()
             self.assertEqual(service.state['connection_state'], 'sleeping')
-            service.reconnect_if_needed()
-            windows.assert_not_called()
+            service.refresh_connection()
+            windows.return_value.has_primary_window.assert_called_once_with(22, exclude=11)
+            thread.assert_called_once()
 
     def test_sleeping_mode_reuses_the_existing_connection_on_one_press(self):
         service = self.service()
         service.state.update(connection_state='sleeping', phase='sleeping', memory_saving=True)
-        with patch.object(bridge.background, 'owned_window', return_value=object()), \
+        with patch.object(bridge.background, 'owned_window', return_value=SimpleNamespace(hwnd=11, pid=22)), \
              patch.object(bridge.background, 'capture_setup_intent') as capture, \
+             patch.object(bridge.native, 'Windows') as windows, \
              patch.object(bridge.threading, 'Thread') as thread:
+            windows.return_value.has_primary_window.return_value = True
             service.request('toggle')
         capture.assert_not_called()
         thread.assert_called_once_with(target=service.worker, args=('toggle', None, None), daemon=True)
+
+    def test_only_the_last_main_window_loss_releases_a_marked_helper(self):
+        service = self.service()
+        service.connection_pid = 42
+        service.state.update(phase='idle', connection_state='ready')
+        helper = SimpleNamespace(hwnd=77, pid=42)
+        with patch.object(bridge.native, 'Windows') as windows, \
+             patch.object(bridge.background, 'owned_window', return_value=helper), \
+             patch.object(bridge.background, 'release_helper_focus') as park, \
+             patch.object(bridge.control, 'status', return_value={'running': True}), \
+             patch.object(bridge.time, 'monotonic', side_effect=[7, 8, 9, 10]), \
+             patch.object(bridge.threading, 'Thread') as thread:
+            windows.return_value.has_primary_window.side_effect = [False, True, False, False]
+            service.refresh_connection()
+            thread.assert_not_called()
+            service.refresh_connection()
+            park.assert_called_once_with(helper)
+            service.refresh_connection()
+            thread.assert_not_called()
+            service.refresh_connection()
+        thread.assert_called_once_with(target=service.release_connection, args=(helper,), daemon=True)
+        self.assertEqual(service.state['phase'], 'disconnecting')
+
+    def test_disconnect_closes_only_switcher_resources_and_preserves_hotkey(self):
+        service = self.service()
+        service.busy = True
+        helper = SimpleNamespace(hwnd=77, pid=42)
+        with patch.object(bridge.native, 'Windows') as windows, \
+             patch.object(bridge.background, 'close') as close, \
+             patch.object(bridge.recovery_journal, 'recover') as recover, \
+             patch.object(bridge, 'recover_native_visibility'), \
+             patch.object(bridge, 'cg_visible', return_value=False), \
+             patch.object(bridge, 'stop_cg') as stop:
+            windows.return_value.has_primary_window.return_value = False
+            service.release_connection(helper)
+        service.pool.close.assert_called_once()
+        stop.assert_called_once()
+        recover.assert_called_once_with(False)
+        close.assert_called_once_with(helper)
+        self.assertFalse(service.busy)
+        self.assertEqual(service.state['connection_state'], 'waiting_gpt')
+        self.assertTrue(service.state['hotkey_registered'])
+
+    def test_standalone_preview_is_ignored_by_bridge_cleanup(self):
+        with patch.object(bridge.control, 'status', return_value={'running': True, 'preview': True}), \
+             patch.object(bridge.cg_ipc, 'Ticket') as ticket:
+            bridge.stop_cg()
+            bridge.hide_cg()
+            self.assertFalse(bridge.cg_visible())
+        ticket.assert_not_called()

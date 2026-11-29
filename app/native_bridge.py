@@ -92,20 +92,19 @@ def write_json(path, data):
             time.sleep(0.01 * (attempt + 1))
 
 
-def cg_command(action, *arguments):
-    return [str(Path(sys.executable).with_name("python.exe")),
-            str(APP_DIR / "control.py"), action, *map(str, arguments)]
+def start_cg():
+    return subprocess.Popen([str(Path(sys.executable).with_name("pythonw.exe")), str(APP_DIR / "player.py")],
+                            cwd=APP_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def ensure_cg(allow_start=True):
+def ensure_cg(allow_start=True, prestarted=False):
     state = control.status()
     if not state.get("running"):
         if not allow_start:
             raise RuntimeError("CG 辅助层未就绪，请重新启动 F8 切换器。当前画面保持不变。")
-        subprocess.Popen([str(Path(sys.executable).with_name("pythonw.exe")),
-                          str(APP_DIR / "player.py")], cwd=APP_DIR,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         creationflags=subprocess.CREATE_NO_WINDOW)
+        if not prestarted:
+            start_cg()
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             state = control.status()
@@ -118,6 +117,8 @@ def ensure_cg(allow_start=True):
 
 def cg_visible():
     state = control.status()
+    if state.get("preview"):
+        return False
     if state.get("hwnd"):
         user = native.Windows().user32
         return bool(user.IsWindow(state['hwnd']) and user.IsWindowVisible(state['hwnd']))
@@ -126,9 +127,11 @@ def cg_visible():
 
 def hide_cg():
     state = control.status()
+    if state.get("preview"):
+        return
     try:
         if state.get("running"):
-            cg_ipc.Ticket("hide").communicate(timeout=3)
+            cg_ipc.Ticket("hide", recipient_pid=state.get("pid")).communicate(timeout=3)
     except Exception:
         logging.exception("CG did not accept normal hide")
     windows = native.Windows()
@@ -160,14 +163,44 @@ def hide_cg():
         raise RuntimeError("无法确认 CG 已撤回。")
 
 
+def stop_cg():
+    state = control.status()
+    if state.get("running") and not state.get("preview"):
+        pid = state.get("pid")
+        ticket = cg_ipc.Ticket("quit", recipient_pid=pid)
+        ticket.communicate(timeout=3)
+        if ticket.returncode != 0:
+            raise RuntimeError("CG 播放器未确认退出。")
+        deadline = time.monotonic() + 2
+        while control.process_alive(pid):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("等待 CG 播放器退出超时。")
+            time.sleep(.05)
+
+
+def client_close_check(pid, session):
+    windows = native.Windows()
+    missing_since = None
+
+    def closed():
+        nonlocal missing_since
+        if windows.process_session(pid) != session:
+            return True
+        if windows.has_primary_window(pid):
+            missing_since = None
+            return False
+        now = time.monotonic()
+        if missing_since is None:
+            missing_since = now
+        return now - missing_since >= 1
+
+    return closed
+
+
 def recover_native_visibility():
     for recovery in PENDING_RESTORE[:]:
-        state = control.status()
         windows, overlay, stop = recovery
-        hwnd = state.get("hwnd")
-        if hwnd and windows.user32.IsWindow(hwnd) and windows.user32.IsWindowVisible(hwnd):
-            continue
-        if not hwnd and state.get("visible"):
+        if cg_visible():
             continue
         stop.set()
         if windows.user32.IsWindow(overlay.hwnd):
@@ -247,7 +280,8 @@ def transition(action, report):
             if playback.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError("CG 未开始显示，原生选择已取消。")
             time.sleep(0.01)
-        first_cg_ms = round((time.perf_counter() - started) * 1000, 1)
+        first_cg_at = time.perf_counter()
+        first_cg_ms = round((first_cg_at - started) * 1000, 1)
         guard.start()
         report(phase="selecting_native", stage="native_selection", form=source, target_form=target, native_visible=False, cg_visible=True)
         trace_focus("cg-visible")
@@ -297,7 +331,7 @@ def transition(action, report):
             "timings_ms": dict(overlay=overlay_ms, prepared=card_ms, first_cg=first_cg_ms, total=round((time.perf_counter()-started)*1000, 1)),
             "foreground_before": original_foreground,
             "foreground_after": windows.user32.GetForegroundWindow(),
-            "background_selection": True}
+            "background_selection": True, "first_cg_at": first_cg_at}
 
 
 def restore_after_playback(playback, windows, overlay, stop_guard, guard, hidden, journal_started, report):
@@ -345,9 +379,10 @@ class Bridge:
         self.request_meta = {}
         self.room_processes = []
         self.room_open_nonce = None
-        self.next_reconnect = 0
         self.next_manual_reconnect = 0
         self.next_health_check = 0
+        self.connection_pid = None
+        self.main_missing_since = None
         self.next_maintenance = 0
         self.last_activity = time.monotonic()
         self.state = {"running": True, "pid": os.getpid(), "phase": "starting",
@@ -373,7 +408,7 @@ class Bridge:
         self.update(hotkey_registered=self.hotkey.registered, hotkey=self.hotkey.active, hotkey_error=self.hotkey.error, settings_error=settings_error, version=VERSION)
         root.after(80, self.poll)
         root.after(1000, self.heartbeat)
-        root.after(50, self.reconnect_if_needed)
+        root.after(50, self.refresh_connection)
 
     def update(self, **changes):
         with self.lock:
@@ -475,7 +510,11 @@ class Bridge:
                     self.ack(command_id, 'ignored_busy', '当前过渡尚未结束。')
                 return
             intent = None
-            helper = background.owned_window()
+            helper = background.owned_window(recover=False)
+            if helper and not native.Windows().has_primary_window(helper.pid, exclude=helper.hwnd):
+                message = 'Codex 主窗口已关闭，请打开 Codex 后按快捷键。'
+                self.ack(command_id, 'cancelled', message)
+                return
             last_error = self.state.get('error') or ''
             replace = helper and last_error.startswith(('后台导航没有响应', '后台个人资料菜单', '辅助 GPT 窗口尚未加载完成'))
             if not helper or replace:
@@ -491,9 +530,10 @@ class Bridge:
                 self.next_manual_reconnect = time.monotonic() + 3
                 intent['replace_helper'] = bool(replace)
                 intent['trigger_vk'] = settings.parse_hotkey(self.state.get('hotkey', 'F8'))[2]
+            self.connection_pid = intent.get('pid') if intent else helper.pid
             self.busy = True
             self.update(phase='connecting_on_press' if intent else 'preparing',
-                        native_switch_confirmed=False, pending_switch_notice=None)
+                        native_switch_confirmed=False, pending_switch_notice=None, error=None, stage=None)
         threading.Thread(target=self.worker, args=(action, command_id, intent), daemon=True).start()
 
     def queue_switch(self, action, command_id):
@@ -543,6 +583,8 @@ class Bridge:
             self.request(action, pending.command_id)
 
     def worker(self, action, command_id, intent=None):
+        started_player = None
+        host_closed = False
         try:
             # COM calls cannot reliably be cancelled in a Python thread. Keep
             # both discovery and invocation outside the long-lived hotkey host.
@@ -550,16 +592,28 @@ class Bridge:
                 self.update(phase="idle", target_form=None)
                 self.ack(command_id, "cancelled", "请求已过期或取消，未执行切换。")
                 return
-            command = [str(Path(sys.executable).with_name('python.exe')), str(APP_DIR / 'native_bridge.py')]
-            command += ['--once', action] if action else ['--prepare-only']
             token = uuid.uuid4().hex
             progress_path = RUNTIME / ('progress-' + token + '.json')
             self.progress_path = progress_path
-            command += ['--progress-token', token]
             worker_started = time.perf_counter()
-            result = self.pool.run(action, token, timeout=32 if intent else (35 if not action else 22), intent=intent)
+            host_pid = intent.get('pid') if intent else self.connection_pid
+            cancelled = None
+            if host_pid:
+                session = intent.get('session') if intent else native.Windows().process_session(host_pid)
+                if not session:
+                    raise isolated_calls.ClientClosed('Codex 进程已退出，已结束本次切换。')
+                cancelled = client_close_check(host_pid, session)
+            if intent and not control.status().get('running'):
+                try:
+                    started_player = start_cg()
+                except OSError:
+                    logging.warning('Could not start CG alongside the helper setup; worker will retry', exc_info=True)
+            result = self.pool.run(action, token, timeout=32 if intent else (35 if not action else 22),
+                                   intent=intent, cg_prestarted=started_player is not None, cancelled=cancelled)
             if action:
                 result['worker_total_ms'] = round((time.perf_counter()-worker_started)*1000, 1)
+                first_cg_at = result.pop('first_cg_at', None)
+                result['worker_first_cg_ms'] = round((first_cg_at - worker_started) * 1000, 1) if first_cg_at else None
                 result['last_switch_failure'] = None
                 if intent:
                     logging.info('First connection foreground: requested=%s completed=%s',
@@ -567,12 +621,16 @@ class Bridge:
             self.progress_path = None
             self.update(phase="idle", connection_state="ready", target_form=None, error=None,
                         control_details=None, stage=None, **result)
-            self.reconnect_failures = 0
-            self.next_health_check = time.monotonic() + 3
+            self.connection_pid = host_pid
+            self.next_health_check = 0
             self.ack(command_id, "completed", "原生智能伙伴已切换。")
             logging.info("Native transition completed: %s", result)
         except Exception as error:
-            logging.exception("Native transition failed")
+            host_closed = isinstance(error, isolated_calls.ClientClosed)
+            if host_closed:
+                logging.info('Switch cancelled after Codex closed: %s', error)
+            else:
+                logging.exception("Native transition failed")
             failure = {}
             progress = control.read_json(self.progress_path) if self.progress_path else {}
             stage = progress.get('stage') or progress.get('phase') or ('preparing' if action else 'background_page')
@@ -584,15 +642,27 @@ class Bridge:
             # journal belongs to that worker; withdraw CG before restoring native.
             try:
                 hide_cg()
+            except Exception:
+                logging.exception('CG hide failed during worker recovery')
+            if started_player is not None and started_player.poll() is None:
+                try:
+                    started_player.terminate()
+                    started_player.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    logging.exception('Could not stop the player started for the failed request')
+            try:
                 recovery_journal.recover(cg_visible())
                 background.release_helper_focus()
-                if intent and background.MENU_LEASE.is_file():
+                if (intent and background.MENU_LEASE.is_file() and not host_closed
+                        and background.same_foreground(native.Windows(), intent)):
                     isolated_calls.run([str(Path(sys.executable).with_name('python.exe')),
                                         str(APP_DIR / 'background_uia.py'), 'cleanup-menu'], timeout=5)
             except Exception:
                 logging.exception('Isolated worker recovery failed; heartbeat will retry')
-            self.reconnect_failures = getattr(self, 'reconnect_failures', 0) + 1
-            self.next_reconnect = time.monotonic() + min(60, 8 * 2 ** min(self.reconnect_failures - 1, 3))
+            self.next_health_check = 0
+            if host_closed:
+                self.ack(command_id, 'cancelled', str(error))
+                return
             try:
                 current_form = native.selected_form(refresh=False)
             except (OSError, ValueError):
@@ -642,44 +712,73 @@ class Bridge:
                 self.last_activity = time.monotonic()
                 self.busy = False
 
-    def reconnect_if_needed(self):
-        if (self.closing or self.busy or self.state.get('phase') == 'error'
-                or time.monotonic() < self.next_reconnect):
+    def refresh_connection(self):
+        """Observe idle state without navigating or starting any worker."""
+        now = time.monotonic()
+        if self.closing or self.busy or now < self.next_health_check:
             return
-        if (self.state.get('connection_state') == 'sleeping' and self.state.get('memory_saving')
-                and not self.pending_request):
+        self.next_health_check = now + (1 if self.connection_pid else 3)
+        windows = native.Windows()
+        helper = background.owned_window(recover=False)
+        host_pid = helper.pid if helper else self.connection_pid
+        has_main = windows.has_primary_window(host_pid, exclude=helper.hwnd if helper else None)
+        if helper and has_main:
+            self.connection_pid = helper.pid
+            self.main_missing_since = None
+            background.release_helper_focus(helper)
+            if self.state.get('phase') not in ('idle', 'sleeping', 'error', 'standby'):
+                self.update(phase='standby', connection_state='standby', native_switch_confirmed=False, error=None)
             return
-        if (self.state.get('connection_state') in ('ready','awaiting_helper') and not recovery_journal.JOURNAL.exists()
-                and time.monotonic()<self.next_health_check):
+
+        player = control.status()
+        owns_resources = bool(helper or self.connection_pid or self.pool.process
+                              or (player.get('running') and not player.get('preview')))
+        if owns_resources:
+            if self.main_missing_since is None:
+                self.main_missing_since = now
+                self.next_health_check = now + 1
+                return
+            if now - self.main_missing_since < 1:
+                return
+            self.busy = True
+            self.update(phase='disconnecting', connection_state='disconnecting', native_switch_confirmed=False)
+            threading.Thread(target=self.release_connection, args=(helper,), daemon=True).start()
             return
-        self.next_health_check=time.monotonic()+3
+
+        self.main_missing_since = None
+        if has_main and self.state.get('phase') == 'error':
+            return
+        phase = 'awaiting_helper' if has_main else 'waiting_gpt'
+        if self.state.get('phase') != phase:
+            self.update(phase=phase, connection_state=phase, native_switch_confirmed=False, error=None)
+
+    def release_connection(self, helper):
+        cleanup_error = None
         try:
-            if recovery_journal.JOURNAL.exists():
-                hide_cg()
-                if not recovery_journal.recover(cg_visible()):
-                    self.update(phase='recovering_native')
-                    return
-            helper = background.owned_window()
-            if self.state.get("connection_state") == "ready" and helper and control.status().get("running"):
-                return
-            # Keep F8 alive while GPT is closed; initialize only after a primary window exists.
+            self.cancel_pending_switch('Codex 连接已关闭，排队请求已取消。')
+            self.pool.close()
             try:
-                windows = native.Windows()
-                main_window = windows.main()
-            except RuntimeError:
-                self.update(phase="waiting_gpt", connection_state="waiting_gpt", native_switch_confirmed=False, error=None)
-                return
-            if not helper:
-                self.update(phase='awaiting_helper', connection_state='awaiting_helper', native_switch_confirmed=False, error=None)
-                return
-            with self.lock:
-                self.busy = True
-                self.update(phase="reconnecting", connection_state="reconnecting", native_switch_confirmed=False, error=None)
-            threading.Thread(target=self.worker, args=(None, None), daemon=True).start()
+                stop_cg()
+            except (OSError, RuntimeError, TimeoutError):
+                logging.exception('CG quit failed while releasing the connection')
+                hide_cg()
+            recovery_journal.recover(cg_visible())
+            recover_native_visibility()
+            if helper and not native.Windows().has_primary_window(helper.pid, exclude=helper.hwnd):
+                background.close(helper)
+            logging.info('Released native connection after client window or helper closed')
         except Exception as error:
-            logging.exception("Connection check failed")
-            self.next_reconnect = time.monotonic() + 8
-            self.update(connection_state="disconnected", error=str(error))
+            cleanup_error = str(error)
+            logging.exception('Could not fully release the native connection')
+        finally:
+            with self.lock:
+                self.connection_pid = None
+                self.main_missing_since = None
+                self.next_health_check = time.monotonic() + 1
+                self.busy = False
+                self.update(phase='waiting_gpt', connection_state='waiting_gpt', native_switch_confirmed=False,
+                            cg_visible=False, native_visible=None, stage=None, target_form=None, pending_switch_notice=None,
+                            worker_first_cg_ms=None, worker_total_ms=None, error=cleanup_error)
 
     def ack(self, command_id, result, message):
         if command_id:
@@ -758,15 +857,17 @@ class Bridge:
                         hide_cg()
                         recovery_journal.recover(cg_visible())
                     recover_native_visibility()
-                    background.release_helper_focus()
                     try:
                         prefs = native.preferences()
-                        self.update(form=native.selected_form(refresh=False), selected_id=prefs.get("selected-avatar-id"),
+                        selected_id = prefs.get("selected-avatar-id")
+                        roles = native.pet_registry.load()
+                        form = next((form for form, role in roles.items() if role.get('id') == selected_id), None)
+                        self.update(form=form, selected_id=selected_id,
                                     native_pet_size_px=prefs.get("avatar-overlay-mascot-width-px", 112))
                     except (OSError, ValueError):
                         self.update(form=None, selected_id=None)
                     if not self.maybe_release_idle_helper():
-                        self.reconnect_if_needed()
+                        self.refresh_connection()
                 else:
                     with self.lock:
                         if self.progress_path and self.state.get('phase') != 'idle':
@@ -789,12 +890,10 @@ class Bridge:
                     cleanup()
                 except Exception:
                     logging.exception("Shutdown cleanup failed")
-            if control.status().get("running"):
-                try:
-                    subprocess.run(cg_command("quit"), capture_output=True, timeout=5,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
-                except Exception:
-                    logging.exception("CG quit did not complete")
+            try:
+                stop_cg()
+            except Exception:
+                logging.exception("CG quit did not complete")
             self.cancel_pending_switch("联动已关闭，排队请求已取消。")
             self.update(running=False, phase="stopped", hotkey_registered=False)
             self.ack(getattr(self, "quit_command", None), "completed", "F8 原生切换器已退出。")
@@ -837,7 +936,7 @@ def main():
                     page_ready = time.perf_counter()
                     if not action:
                         report(stage='cg_player')
-                    ensure_cg()
+                    ensure_cg(prestarted=request.get('cg_prestarted', False))
                     if request.get('intent'):
                         logging.info('First connection: background_page_ms=%.0f cg_ready_ms=%.0f',
                                      (page_ready - setup_started) * 1000, (time.perf_counter() - page_ready) * 1000)

@@ -170,6 +170,52 @@ class TransitionReadinessTests(unittest.TestCase):
             self.assertIs(background._finish_prepare(helper,'feibi'),card)
         self.assertEqual([call.args[0] for call in read.call_args_list], [11,11,11])
 
+    def test_fresh_helper_uses_ready_navigation_before_searching_for_pet_cards(self):
+        helper, settings_entry, pets_entry = SimpleNamespace(hwnd=11), Mock(), Mock()
+        with patch.object(background.native, 'automation'), \
+             patch.object(background, 'find_setup_route', return_value=('settings', settings_entry)), \
+             patch.object(background, 'navigate_setup', return_value=pets_entry) as navigate, \
+             patch.object(background, 'setup_action'), \
+             patch.object(background.msaa_controls, 'execute'), \
+             patch.object(background.msaa_controls, 'pet_actions') as scan, \
+             patch.object(background, 'wait_for_pet_actions', return_value={'feibi': object()}) as wait:
+            self.assertTrue(background._finish_prepare(helper, fresh_helper=True)['prepared'])
+        self.assertIs(navigate.call_args.args[0], settings_entry)
+        scan.assert_not_called()
+        wait.assert_called_once_with(11, 4)
+
+    def test_profile_uses_parked_window_after_short_unsuccessful_expand(self):
+        control, helper, settings = Mock(), Mock(), Mock()
+        control.GetPattern.return_value.ExpandCollapseState = 0
+        with patch.object(background.native, 'automation'), \
+             patch.object(background, 'click_background') as click, \
+             patch.object(background, 'setup_action') as semantic:
+            destination = Mock(side_effect=[None, settings])
+            self.assertIs(background.navigate_setup(control, helper, 'profile', destination), settings)
+        click.assert_called_once_with(control, helper)
+        semantic.assert_not_called()
+        self.assertEqual([call.args[0] for call in destination.call_args_list], [.75, 1])
+
+    def test_expanded_profile_is_never_clicked_again(self):
+        control = Mock()
+        control.GetPattern.return_value.ExpandCollapseState = 1
+        with patch.object(background.native, 'automation'), \
+             patch.object(background, 'click_background') as click:
+            with self.assertRaisesRegex(RuntimeError, '个人资料菜单已打开'):
+                background.navigate_setup(control, Mock(), 'profile', lambda timeout: None)
+        click.assert_not_called()
+
+    def test_profile_can_use_fallback_after_parked_click_was_rejected(self):
+        control, helper, settings = Mock(), Mock(), Mock()
+        control.GetPattern.return_value.ExpandCollapseState = 0
+        destination = Mock(side_effect=[None, None, settings])
+        with patch.object(background.native, 'automation'), \
+             patch.object(background, 'click_background', side_effect=[RuntimeError('window moved'), None]) as click, \
+             patch.object(background, 'setup_action'), \
+             patch.object(background.msaa_controls, 'execute'):
+            self.assertIs(background.navigate_setup(control, helper, 'profile', destination), settings)
+        self.assertEqual(click.call_count, 2)
+
     def test_setup_snapshot_prioritizes_settings_and_refuses_ambiguous_entries(self):
         from uiautomation.uiautomation import _AutomationClient
 

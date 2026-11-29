@@ -154,7 +154,7 @@ class Windows:
             self.kernel32.CloseHandle(handle)
         return None
 
-    def enumerate(self) -> list[NativeWindow]:
+    def enumerate(self, owner_pid=None) -> list[NativeWindow]:
         result = []
         paths = {}
         callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -162,6 +162,8 @@ class Windows:
         def callback(hwnd, _):
             pid = wintypes.DWORD()
             self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if owner_pid is not None and pid.value != owner_pid:
+                return True
             if pid.value not in paths:
                 paths[pid.value] = self.executable(pid.value)
             executable = paths[pid.value].lower()
@@ -183,6 +185,12 @@ class Windows:
         self.user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
         self.user32.EnumWindows(callback_type(callback), 0)
         return result
+
+    def has_primary_window(self, owner_pid=None, exclude=None) -> bool:
+        # A minimized primary window still has WS_VISIBLE. The pet overlay,
+        # Quick Chat and our parked helper are excluded by their styles.
+        return any(w.hwnd != exclude and w.visible and w.class_name == "Chrome_WidgetWin_1"
+                   and w.title == "ChatGPT" and not w.exstyle & 0x88 for w in self.enumerate(owner_pid))
 
     def main(self) -> NativeWindow:
         # The Electron main window uses a custom titlebar, without WS_CAPTION.

@@ -45,14 +45,18 @@ def labels():
                     yield item
         patterns = {key: re.compile('"' + re.escape(value) + r'"\s*:\s*("(?:[^"\\]|\\.)*")')
                     for key, value in KEYS.items()}
+        anchors = {key: ('"' + value + '"').encode('ascii') for key, value in KEYS.items()}
         with archive.open('rb') as stream:
             _, size, _, length = struct.unpack('<IIII', stream.read(16))
             header = json.loads(stream.read(length))
             for item in files(header['files']):
                 stream.seek(8 + size + int(item['offset']))
-                source = stream.read(item['size']).decode('utf-8', 'replace')
-                for key, pattern in patterns.items():
-                    result[key].update(json.loads(m.group(1)) for m in pattern.finditer(source))
+                data = stream.read(item['size'])
+                present = [key for key, anchor in anchors.items() if anchor in data]
+                if present:
+                    source = data.decode('utf-8', 'replace')
+                    for key in present:
+                        result[key].update(json.loads(m.group(1)) for m in patterns[key].finditer(source))
         result = {key: sorted(values) for key, values in result.items()}
         cache.parent.mkdir(exist_ok=True)
         cache.write_text(json.dumps({'stamp': stamp, 'labels': result}, ensure_ascii=False), encoding='utf-8')

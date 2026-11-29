@@ -67,10 +67,17 @@ jobs:
           grep -q '[[:graph:]]' release-notes.md
           printf '\nZIP SHA-256: `%s`\n' "$ARCHIVE_DIGEST" >> release-notes.md
           gh release create "$RELEASE_TAG" "$ARCHIVE" --target "$GITHUB_SHA" --draft --title "$RELEASE_TAG" --notes-file release-notes.md
-          release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RELEASE_TAG\" and .draft) | .id")
-          [[ "$release_id" =~ ^[0-9]+$ ]]
-          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq ".assets[] | select(.name == \"$ARCHIVE\" and .state == \"uploaded\") | .digest")
+          digest=""
+          for attempt in {1..10}; do
+            release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RELEASE_TAG\" and .draft) | .id")
+            if [[ "$release_id" =~ ^[0-9]+$ ]]; then
+              digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq ".assets[] | select(.name == \"$ARCHIVE\" and .state == \"uploaded\") | .digest // empty")
+              [[ -z "$digest" ]] || break
+            fi
+            sleep 3
+          done
           [[ "$digest" == "sha256:$ARCHIVE_DIGEST" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" == "$GITHUB_SHA" ]]
           gh release edit "$RELEASE_TAG" --draft=false --latest
       - name: Retire older installers
         run: python tools/retire_releases.py

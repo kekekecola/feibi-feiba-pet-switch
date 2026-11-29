@@ -2,6 +2,7 @@ from pathlib import Path
 import sys,tempfile,json,time
 from unittest.mock import Mock,patch
 import unittest
+from types import SimpleNamespace
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app'))
 import background_uia as b
 import native_bridge as bridge
@@ -27,16 +28,43 @@ class IdleEfficiencyTests(unittest.TestCase):
 
     def test_ready_connection_never_runs_periodic_full_preparation(self):
         obj=bridge.Bridge.__new__(bridge.Bridge)
-        obj.closing=False;obj.busy=False;obj.next_reconnect=0;obj.next_health_check=0
-        obj.state={'connection_state':'ready'};obj.update=Mock()
-        with patch.object(bridge.recovery_journal,'JOURNAL') as journal, \
-             patch.object(bridge.background,'owned_window',return_value=object()), \
-             patch.object(bridge.control,'status',return_value={'running':True}), \
-             patch.object(bridge.native,'Windows') as windows:
-            journal.exists.return_value=False
-            obj.reconnect_if_needed()
-            obj.update.assert_not_called();windows.assert_not_called()
-            self.assertGreater(obj.next_health_check,time.monotonic())
+        obj.closing=False;obj.busy=False;obj.next_health_check=0
+        obj.connection_pid=22
+        obj.state={'phase':'idle', 'connection_state':'ready'};obj.update=Mock()
+        helper = SimpleNamespace(hwnd=11, pid=22)
+        with patch.object(bridge.background,'owned_window',return_value=helper) as owned, \
+             patch.object(bridge.background,'release_helper_focus') as park, \
+             patch.object(bridge.native,'Windows') as windows, \
+             patch.object(bridge.threading,'Thread') as thread:
+            windows.return_value.has_primary_window.return_value = True
+            obj.refresh_connection()
+            obj.update.assert_not_called()
+            owned.assert_called_once_with(recover=False)
+            park.assert_called_once_with(helper)
+            thread.assert_not_called()
+        self.assertGreater(obj.next_health_check,time.monotonic())
+
+    def test_read_only_lookup_does_not_scan_or_park_orphan_windows(self):
+        windows = Mock()
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(b, 'STATE', Path(folder) / 'absent.json'), \
+             patch.object(b, 'api', return_value=(windows, Mock())), \
+             patch.object(b, 'invisible') as park:
+            self.assertIsNone(b.owned_window(recover=False))
+        windows.enumerate.assert_not_called()
+        park.assert_not_called()
+
+    def test_primary_window_detection_ignores_helpers_and_accepts_minimized_main(self):
+        windows = native.Windows.__new__(native.Windows)
+        main = native.NativeWindow(10, 22, 'ChatGPT', 'Chrome_WidgetWin_1', True, 0,
+                                   0, (-32000, -32000, -31900, -31900), 96)
+        overlay = native.NativeWindow(11, 22, 'ChatGPT', 'Chrome_WidgetWin_1', True, 0, 0x8, (0, 0, 100, 100), 96)
+        helper = native.NativeWindow(12, 22, 'ChatGPT', 'Chrome_WidgetWin_1', True, 0, 0, (0, 0, 100, 100), 96)
+        with patch.object(windows, 'enumerate', return_value=[main, overlay, helper]) as enum:
+            self.assertTrue(windows.has_primary_window(22, exclude=12))
+            enum.assert_called_once_with(22)
+        with patch.object(windows, 'enumerate', return_value=[overlay, helper]):
+            self.assertFalse(windows.has_primary_window(22, exclude=12))
 
     def test_known_pet_heartbeat_skips_global_client_state(self):
         with patch.object(native,'preferences',return_value={'selected-avatar-id':'pet_known'}), \
