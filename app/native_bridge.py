@@ -35,6 +35,7 @@ ACTIONS = {"toggle", "take-off", "put-on"} | SHUTDOWN_ACTIONS
 PENDING_RESTORE = []
 SWITCH_QUEUE_SECONDS = 12
 MEMORY_IDLE_SECONDS = 300
+FILE_POLL_INTERVAL_MS = 120
 
 
 @dataclass(frozen=True)
@@ -52,27 +53,53 @@ def trace_focus(stage):
 class ServiceLoop:
     """Timer loop without a GUI window or a keyboard-focus target."""
     def __init__(self):
+        self.condition = threading.Condition()
         self.callbacks = []
         self.serial = 0
         self.running = True
 
     def after(self, milliseconds, callback):
-        self.serial += 1
-        heapq.heappush(self.callbacks, (time.monotonic() + milliseconds / 1000, self.serial, callback))
+        with self.condition:
+            if self.running:
+                self.serial += 1
+                heapq.heappush(self.callbacks, (time.monotonic() + milliseconds / 1000, self.serial, callback))
+                self.condition.notify()
 
     def destroy(self):
-        self.running = False
+        with self.condition:
+            self.running = False
+            self.condition.notify()
 
     def mainloop(self):
-        while self.running:
-            if self.callbacks and self.callbacks[0][0] <= time.monotonic():
+        while True:
+            with self.condition:
+                while self.running:
+                    if not self.callbacks:
+                        self.condition.wait()
+                        continue
+                    delay = self.callbacks[0][0] - time.monotonic()
+                    if delay <= 0:
+                        break
+                    self.condition.wait(timeout=delay)
+                if not self.running:
+                    return
                 _, _, callback = heapq.heappop(self.callbacks)
-                try:
-                    callback()
-                except Exception:
-                    logging.exception("Service callback failed; keeping hotkey service alive")
-            else:
-                time.sleep(0.02)
+            try:
+                callback()
+            except Exception:
+                logging.exception("Service callback failed; keeping hotkey service alive")
+
+
+class WakeQueue(queue.Queue):
+    """Schedule the consumer as soon as a native thread enqueues an event."""
+
+    def __init__(self, wake):
+        super().__init__()
+        self.wake = wake
+
+    def put(self, item, block=True, timeout=None):
+        super().put(item, block, timeout)
+        self.wake()
 
 
 from hotkeys import GlobalF8
@@ -217,7 +244,7 @@ def confirm_playback(playback, conflict):
         raise RuntimeError('本次CG已撤回或未显示，已取消原生选择。')
 
 
-def transition(action, report):
+def transition(action, report, *, prepared_cards=None):
     started = time.perf_counter()
     report(stage='native_window')
     source = native.selected_form(refresh=False)
@@ -249,7 +276,7 @@ def transition(action, report):
         report(phase="preparing", stage="pet_cards", form=source, target_form=target)
         ensure_cg(allow_start=False)
         # Validate the fresh settings tree before hiding the original pet.
-        card = selector.prepare(target, reuse_only=True)
+        card = selector.prepare(target, reuse_only=True, prepared_cards=prepared_cards)
         card_ms = round((time.perf_counter()-started)*1000,1)
         trace_focus('card-ready')
         if native.selected_form(refresh=False) != source or not windows.user32.IsWindowVisible(overlay.hwnd):
@@ -390,7 +417,10 @@ class Bridge:
                       "native_bridge_configured": True, "native_switch_confirmed": False,
                       "background_selection": True,
                       "hotkey": "F8", "hotkey_registered": False, "cg_visible": False}
-        self.hotkey_events = queue.Queue()
+        def wake_events():
+            root.after(0, self._poll_events)
+
+        self.hotkey_events = WakeQueue(wake_events)
         try:
             config = settings.load()
             desired_hotkey = config['hotkey']
@@ -399,14 +429,15 @@ class Bridge:
         except (OSError, ValueError) as error:
             desired_hotkey, settings_error = 'F8', str(error)
             self.state['memory_saving'] = False
-        self.hotkey = GlobalF8(self.hotkey_events, desired_hotkey, settings.last_good())
+        self.hotkey = GlobalF8(self.hotkey_events, desired_hotkey, settings.last_good(),
+                               notifications=WakeQueue(wake_events))
         self.settings_stamp = None
         self.progress_path = None
         self.tray = tray.Tray(self.hotkey_events)
         self.tray.start()
         self.hotkey.install()
         self.update(hotkey_registered=self.hotkey.registered, hotkey=self.hotkey.active, hotkey_error=self.hotkey.error, settings_error=settings_error, version=VERSION)
-        root.after(80, self.poll)
+        root.after(FILE_POLL_INTERVAL_MS, self.poll)
         root.after(1000, self.heartbeat)
         root.after(50, self.refresh_connection)
 
@@ -796,14 +827,25 @@ class Bridge:
             logging.exception("Command polling failed; will retry")
         finally:
             if self.state.get("running", True):
-                self.root.after(80, self.poll)
+                self.root.after(FILE_POLL_INTERVAL_MS, self.poll)
 
-    def _poll_once(self):
-        if self.closing and not self.busy:
-            self.close()
+    def _poll_events(self):
+        if self.closing or not self.state.get("running", True):
             return
-        while not self.hotkey_events.empty():
-            item = self.hotkey_events.get_nowait()
+        # Apply a changed binding before handling a press from that binding.
+        while not self.hotkey.notifications.empty():
+            notification = self.hotkey.notifications.get_nowait()
+            try:
+                self.update(**notification)
+                if notification.get('hotkey_registered') and not notification.get('hotkey_error'):
+                    settings.remember_good(notification['hotkey'])
+            except OSError:
+                logging.exception("Could not persist hotkey binding status")
+        while not self.closing and self.state.get("running", True):
+            try:
+                item = self.hotkey_events.get_nowait()
+            except queue.Empty:
+                return
             if isinstance(item, str) and item in ("controlroom", "diagnose", "settings", "update", "logs", "help"):
                 self.utility(item)
                 continue
@@ -811,13 +853,13 @@ class Bridge:
                 self.request(*item)
             else:
                 self.request(item)
-        while not self.hotkey.notifications.empty():
-            notification = self.hotkey.notifications.get_nowait()
-            self.update(**notification)
-            if notification.get('hotkey_registered') and not notification.get('hotkey_error'):
-                settings.remember_good(notification['hotkey'])
+
+    def _poll_once(self):
+        if self.closing:
+            if not self.busy:
+                self.close()
+            return
         folder = RUNTIME / "bridge-commands"
-        folder.mkdir(parents=True, exist_ok=True)
         for path in sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime):
             command = control.read_json(path)
             if (RUNTIME / "bridge-acks" / path.name).exists():
@@ -832,6 +874,8 @@ class Bridge:
             elif len(path.stem) == 32 and all(c in '0123456789abcdef' for c in path.stem):
                 self.ack(path.stem, 'failed', '无效命令数据，未执行。')
             path.unlink(missing_ok=True)
+            if self.closing:
+                return
         self.dispatch_pending_switch()
 
     def heartbeat(self):
@@ -932,9 +976,11 @@ def main():
                         path = RUNTIME / ('progress-'+token+'.json')
                         write_json(path, control.read_json(path) | data | {'token':token})
                     setup_started = time.perf_counter()
+                    prepared_cards = None
                     if action is None or request.get('intent') or not background.owned_window():
                         report(stage='background_page')
-                        background.prepare(intent=request.get('intent') if action else None)
+                        prepared_cards = background.prepare(intent=request.get('intent') if action else None,
+                                                            capture_cards=bool(action))
                     page_ready = time.perf_counter()
                     if not action:
                         report(stage='cg_player')
@@ -942,7 +988,8 @@ def main():
                     if request.get('intent'):
                         logging.info('First connection: background_page_ms=%.0f cg_ready_ms=%.0f',
                                      (page_ready - setup_started) * 1000, (time.perf_counter() - page_ready) * 1000)
-                    result = transition(action, report) if action else {'form': native.selected_form(refresh=False)}
+                    result = (transition(action, report, prepared_cards=prepared_cards) if action
+                              else {'form': native.selected_form(refresh=False)})
                     print(json.dumps(dict(job=request['job'],result=result),ensure_ascii=False),flush=True)
                 except Exception as error:
                     logging.exception('Warm worker request failed')
@@ -956,14 +1003,15 @@ def main():
         try:
             auto = native.automation()
             with auto.UIAutomationInitializerInThread():
+                prepared_cards = None
                 if not args.once or not background.owned_window():
-                    background.prepare()
+                    prepared_cards = background.prepare(capture_cards=bool(args.once))
                 ensure_cg()
                 def report(**data):
                     logging.info('phase %s', data)
                     if args.progress_token:
                         write_json(RUNTIME / ('progress-' + args.progress_token + '.json'), dict(token=args.progress_token, **data))
-                result = transition(args.once, report) if args.once else {}
+                result = transition(args.once, report, prepared_cards=prepared_cards) if args.once else {}
             print(json.dumps(result, ensure_ascii=False))
             return 0
         except Exception as error:

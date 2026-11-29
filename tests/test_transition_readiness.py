@@ -125,6 +125,7 @@ class TransitionReadinessTests(unittest.TestCase):
     def test_cg_gate_runs_immediately_before_native_action(self):
         selector = background.BackgroundSelection.__new__(background.BackgroundSelection)
         selector.windows = self.window_api()
+        selector.reused_cards = None
         user = selector.windows.user32
         user.GetForegroundWindow.return_value = 99
         user.GetSystemMetrics.return_value = 0
@@ -138,6 +139,20 @@ class TransitionReadinessTests(unittest.TestCase):
                 selector.select('feibi', object(), before_action=Mock(side_effect=RuntimeError('CG withdrawn')))
             execute.assert_not_called()
             self.assertEqual([call.args for call in user.EnableWindow.call_args_list], [(11, True), (11, False)])
+
+    def test_reused_card_replaced_after_preparation_never_receives_a_native_action(self):
+        selector = background.BackgroundSelection.__new__(background.BackgroundSelection)
+        selector.windows = self.window_api()
+        selector.window = self.helper_window()
+        selector.reused_cards = {'feiba': object()}
+        with patch.object(background, 'api', return_value=(selector.windows, Mock())), \
+             patch.object(background, 'window_from_state', return_value=selector.window), \
+             patch.object(background.native, 'preferences', return_value={}), \
+             patch.object(msaa_controls, 'pet_actions_are_current', return_value=False), \
+             patch.object(msaa_controls, 'execute') as execute:
+            with self.assertRaisesRegex(RuntimeError, '卡片已变化'):
+                selector.select('feiba', selector.reused_cards['feiba'])
+        execute.assert_not_called()
 
     def test_conflict_or_disappearing_cg_aborts(self):
         ticket = Mock()
@@ -183,6 +198,53 @@ class TransitionReadinessTests(unittest.TestCase):
              patch.object(background.msaa_controls,'pet_actions',side_effect=[missing,missing,{'feibi':card}]) as read:
             self.assertIs(background._finish_prepare(helper,'feibi'),card)
         self.assertEqual([call.args[0] for call in read.call_args_list], [11,11,11])
+
+    def test_pending_window_load_polls_routes_more_often_than_the_full_card_tree(self):
+        helper, section = self.helper_window(), Mock()
+        now = 0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def route(*args):
+            return (None, None) if now < 1.5 else ('profile', section)
+
+        missing = msaa_controls.PetControlsError(['菲比啾比', '菲八啾比'], [], {})
+        with patch.object(background.native, 'automation'), \
+             patch.object(background.time, 'monotonic', side_effect=lambda: now), \
+             patch.object(background.time, 'sleep', side_effect=advance), \
+             patch.object(background, 'find_setup_route', side_effect=route) as routes, \
+             patch.object(background, 'navigate_setup', return_value=section), \
+             patch.object(background, 'ensure_parked'), \
+             patch.object(background, 'setup_action'), \
+             patch.object(background.msaa_controls, 'execute'), \
+             patch.object(background.msaa_controls, 'pet_actions', side_effect=missing) as scan, \
+             patch.object(background, 'wait_for_pet_actions', return_value={'feibi': object()}):
+            self.assertTrue(background._finish_prepare(helper, fresh_helper=True)['prepared'])
+        self.assertGreaterEqual(routes.call_count, 10)
+        self.assertEqual(scan.call_count, 2)
+
+    def test_prepared_cards_avoid_a_repeat_scan_and_fall_back_if_a_control_changed(self):
+        selector = background.BackgroundSelection.__new__(background.BackgroundSelection)
+        selector.window = self.helper_window()
+        feibi, feiba = Mock(), Mock()
+        for accessible, name in ((feibi, '菲比啾比'), (feiba, '菲八啾比')):
+            accessible.accRole.return_value = 43
+            accessible.accName.return_value = name
+            accessible.accDefaultAction.return_value = 'Press'
+        actions = {'feibi': (feibi, 0), 'feiba': (feiba, 0)}
+        roles = {'feibi': {'name': '菲比啾比'}, 'feiba': {'name': '菲八啾比'}}
+        fresh = object()
+        with patch.object(background.native, 'preferences', return_value={'selected-avatar-id': 'pet_source'}), \
+             patch.object(msaa_controls.pet_registry, 'load', return_value=roles), \
+             patch.object(msaa_controls, 'pet_actions', return_value={'feiba': fresh}) as scan:
+            prepared = background.prepared_result(selector.window, actions, None, True, reused=False)
+            self.assertIs(selector.prepare('feiba', prepared_cards=prepared), actions['feiba'])
+            scan.assert_not_called()
+            feiba.accName.return_value = '已替换的控件'
+            self.assertIs(selector.prepare('feiba', prepared_cards=prepared), fresh)
+        scan.assert_called_once()
 
     def test_fresh_helper_uses_ready_navigation_before_searching_for_pet_cards(self):
         helper, settings_entry, pets_entry = SimpleNamespace(hwnd=11), Mock(), Mock()

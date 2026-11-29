@@ -6,9 +6,9 @@ from settings import parse_hotkey
 
 
 class GlobalF8:
-    def __init__(self, events, hotkey='F8', fallback=None):
+    def __init__(self, events, hotkey='F8', fallback=None, *, notifications=None):
         self.events = events
-        self.notifications = queue.Queue()
+        self.notifications = queue.Queue() if notifications is None else notifications
         self.requests = queue.Queue()
         self.ready = threading.Event()
         self.thread_id = None

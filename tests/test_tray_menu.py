@@ -1,13 +1,15 @@
 import ctypes
 from ctypes import wintypes
 from pathlib import Path
+import queue
 import sys
 import unittest
+from unittest.mock import Mock
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'app'))
-from tray import menu_entries,event_action
+from tray import Tray, menu_entries,event_action
 
 
 class TrayMenuTests(unittest.TestCase):
@@ -28,6 +30,28 @@ class TrayMenuTests(unittest.TestCase):
         for event in (0x201,0x202,0x203,0x400,0x401,0x10202,0x10400):
             self.assertEqual(event_action(event),'controlroom')
         self.assertIsNone(event_action(0x205))
+
+    def test_heartbeat_only_changes_tray_snapshot_when_tooltip_is_same(self):
+        tray = Tray(queue.SimpleQueue())
+        tray.hwnd = 11
+        tray.registered = True
+        tray.user = Mock()
+        tray.update(self.state(updated_at=1))
+        tray.update(self.state(updated_at=2))
+        tray.user.PostMessageW.assert_called_once_with(11, 0x8002, 0, 0)
+        self.assertEqual(tray.state['updated_at'], 2)
+        tray.update(self.state(updated_at=3, phase='waiting_gpt'))
+        self.assertEqual(tray.user.PostMessageW.call_count, 2)
+
+    def test_failed_tray_post_is_retried_when_next_snapshot_arrives(self):
+        tray = Tray(queue.SimpleQueue())
+        tray.hwnd = 11
+        tray.registered = True
+        tray.user = Mock()
+        tray.user.PostMessageW.side_effect = [False, True]
+        tray.update(self.state())
+        tray.update(self.state())
+        self.assertEqual(tray.user.PostMessageW.call_count, 2)
 
     def test_native_multi_resolution_icon_loads(self):
         icon = ROOT / 'app' / 'assets' / 'feibi-tray.ico'

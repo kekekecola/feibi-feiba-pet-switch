@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -22,6 +23,8 @@ MENU_LEASE = RUNTIME / "connect-menu.json"
 MARKER = "FeibiNativeBackgroundSettings"
 MARKER_VALUE = 0x46484942
 PARKED_STYLES = 0x00080000 | 0x08000000 | 0x80 | 0x20
+CARD_SCAN_INTERVAL = .8
+PREPARED_CARDS_MAX_AGE = .6
 _next_recovery_scan = 0
 
 
@@ -444,7 +447,31 @@ def provision(intent):
     return found[0]
 
 
-def prepare(intent=None):
+@dataclass(frozen=True)
+class PreparedCards:
+    hwnd: int
+    pid: int
+    selected_id: str
+    collected_at: float
+    actions: dict
+
+
+def prepared_result(helper, actions, target, capture_cards, reused):
+    if target:
+        return actions[target]
+    if capture_cards:
+        collected_at = time.monotonic()
+        try:
+            selected_id = native.preferences().get('selected-avatar-id')
+        except (OSError, ValueError):
+            return None
+        if selected_id:
+            return PreparedCards(helper.hwnd, helper.pid, selected_id, collected_at, actions)
+        return None
+    return {'prepared': True, 'hwnd': helper.hwnd, 'reused': reused}
+
+
+def prepare(intent=None, *, capture_cards=False):
     helper = owned_window()
     if helper is not None and intent and intent.get('replace_helper'):
         windows, _ = api()
@@ -479,19 +506,19 @@ def prepare(intent=None):
         watcher.start()
         try:
             return_focus()
-            return finish_prepare(helper, allow_created_foreground=True)
+            return finish_prepare(helper, allow_created_foreground=True, capture_cards=capture_cards)
         finally:
             stop.set()
             return_focus()
             watcher.join(timeout=.2)
             cleanup_connection_menu()
     try:
-        msaa_controls.pet_actions(helper.hwnd, native.PET_NAMES)
+        actions = msaa_controls.pet_actions(helper.hwnd, native.PET_NAMES)
     except RuntimeError as error:
         if ambiguous_cards(error):
             raise
-        return finish_prepare(helper)
-    return {'prepared': True, 'hwnd': helper.hwnd, 'reused': True}
+        return finish_prepare(helper, capture_cards=capture_cards)
+    return prepared_result(helper, actions, None, capture_cards, reused=True)
 
 
 def find_setup_route(root, keys, timeout=0):
@@ -643,7 +670,7 @@ def wait_for_pet_actions(hwnd, seconds):
             time.sleep(0.25)
 
 
-def finish_prepare(helper, target=None, allow_created_foreground=False):
+def finish_prepare(helper, target=None, allow_created_foreground=False, *, capture_cards=False):
     windows, _ = api()
     user = windows.user32
     identity = {'hwnd': helper.hwnd, 'pid': helper.pid}
@@ -655,9 +682,7 @@ def finish_prepare(helper, target=None, allow_created_foreground=False):
         helper = ensure_parked(helper, alpha=1)
         prepared = True
         user.EnableWindow(helper.hwnd, True)
-        if allow_created_foreground:
-            return _finish_prepare(helper, target, fresh_helper=True)
-        return _finish_prepare(helper, target)
+        return _finish_prepare(helper, target, fresh_helper=allow_created_foreground, capture_cards=capture_cards)
     finally:
         live = window_from_state(windows, identity) if prepared else None
         if live:
@@ -673,35 +698,61 @@ def finish_prepare(helper, target=None, allow_created_foreground=False):
                     user.EnableWindow(live.hwnd, False)
 
 
-def _finish_prepare(helper, target=None, fresh_helper=False):
+def _finish_prepare(helper, target=None, fresh_helper=False, *, capture_cards=False):
     from comtypes import COMError
     r = native.automation().ControlFromHandle(helper.hwnd)
     # New windows may asynchronously restore the settings route. Wait for a
     # usable route rather than treating its temporary blank tree as menu failure.
     started = time.monotonic()
     deadline = started + 10
+    next_card_scan = started
+    uia_seconds = card_seconds = 0
+    uia_scans = card_scans = 0
+    actions = None
+
+    def probe_route():
+        nonlocal uia_seconds, uia_scans
+        scan_started = time.monotonic()
+        try:
+            return find_setup_route(r, ('pets', 'settings', 'profile'))
+        finally:
+            uia_seconds += time.monotonic() - scan_started
+            uia_scans += 1
+
     while True:
-        route, control = (find_setup_route(r, ('pets', 'settings', 'profile')) if fresh_helper else (None, None))
+        # A repaired window may already have valid MSAA cards. Probe them
+        # before trying to navigate away from the existing page.
+        route, control = probe_route() if fresh_helper or card_scans else (None, None)
         # A new window that already exposes navigation can go straight to it.
         # If it restores Pets or only exposes MSAA, retain the full card check.
-        if route in ('settings', 'profile'):
+        if fresh_helper and route in ('settings', 'profile'):
             break
-        try:
-            actions = msaa_controls.pet_actions(helper.hwnd, native.PET_NAMES)
-            if target:
-                return actions[target]
-            return {'prepared':True, 'hwnd':helper.hwnd, 'reused':True}
-        except RuntimeError as error:
-            if ambiguous_cards(error):
-                raise
-        if not fresh_helper:
-            route, control = find_setup_route(r, ('pets', 'settings', 'profile'))
-        if control is not None:
+        now = time.monotonic()
+        if control is not None or now >= next_card_scan or now >= deadline:
+            try:
+                actions = msaa_controls.pet_actions(helper.hwnd, native.PET_NAMES)
+            except RuntimeError as error:
+                if ambiguous_cards(error):
+                    raise
+            finally:
+                scan_finished = time.monotonic()
+                card_seconds += scan_finished - now
+                card_scans += 1
+                next_card_scan = scan_finished + CARD_SCAN_INTERVAL
+            if actions is not None:
+                break
+        if not uia_scans:
+            route, control = probe_route()
+        if control is not None or time.monotonic() >= deadline:
             break
-        if time.monotonic() >= deadline:
-            raise RuntimeError('辅助 GPT 窗口尚未加载完成。')
         time.sleep(.15)
-    logging.info('Connection route: %s discovered in %.0f ms', route, (time.monotonic() - started) * 1000)
+    logging.info('Connection route search: result=%s elapsed=%.0f ms, UIA %.0f ms (%d), MSAA %.0f ms (%d)',
+                 'pet_cards' if actions is not None else route or 'unavailable', (time.monotonic() - started) * 1000,
+                 uia_seconds * 1000, uia_scans, card_seconds * 1000, card_scans)
+    if actions is not None:
+        return prepared_result(helper, actions, target, capture_cards, reused=True)
+    if control is None:
+        raise RuntimeError('辅助 GPT 窗口尚未加载完成。')
     if route == 'profile':
         control = navigate_setup(control, helper, 'profile', lambda timeout: setup_control(r, 'settings', timeout))
         route = 'settings'
@@ -743,9 +794,7 @@ def _finish_prepare(helper, target=None, fresh_helper=False):
             click_background(section, helper)
             actions = wait_for_pet_actions(helper.hwnd, 5)
     logging.info('Connection navigation: pet cards ready in %.0f ms', (time.monotonic() - pet_page_started) * 1000)
-    if target:
-        return actions[target]
-    return {"prepared": True, "hwnd": helper.hwnd, "reused": False}
+    return prepared_result(helper, actions, target, capture_cards, reused=False)
 
 
 class BackgroundSelection:
@@ -754,9 +803,19 @@ class BackgroundSelection:
         self.window = owned_window()
         if not self.window:
             raise RuntimeError("后台设置窗口未就绪。请先重新启动 F8 切换器完成准备。")
+        self.reused_cards = None
 
-    def prepare(self, target, repair=True, reuse_only=False):
+    def prepare(self, target, repair=True, reuse_only=False, *, prepared_cards=None):
         self.repaired = False
+        self.reused_cards = None
+        if (prepared_cards is not None
+                and (prepared_cards.hwnd, prepared_cards.pid) == (self.window.hwnd, self.window.pid)
+                and time.monotonic() - prepared_cards.collected_at <= PREPARED_CARDS_MAX_AGE
+                and native.preferences().get('selected-avatar-id') == prepared_cards.selected_id
+                and msaa_controls.pet_actions_are_current(prepared_cards.actions, native.PET_NAMES)):
+            logging.info('Reused the verified pet cards from the current switch request')
+            self.reused_cards = prepared_cards.actions
+            return prepared_cards.actions[target]
         try:
             return msaa_controls.pet_actions(self.window.hwnd, native.PET_NAMES)[target]
         except RuntimeError as error:
@@ -798,6 +857,8 @@ class BackgroundSelection:
         previous_id = native.preferences().get('selected-avatar-id')
         try:
             user.EnableWindow(hwnd, True)
+            if self.reused_cards and not msaa_controls.pet_actions_are_current(self.reused_cards, native.PET_NAMES):
+                raise RuntimeError('准备好的宠物卡片已变化，请重新按一次快捷键。')
             if before_action:
                 before_action()
             live = window_from_state(windows, identity)

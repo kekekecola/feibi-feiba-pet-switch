@@ -138,6 +138,26 @@ def pet_actions(hwnd, names):
     return collector.resolve(limited)
 
 
+def pet_actions_are_current(actions, names):
+    """Check the retained controls from one complete scan before reusing it."""
+    from comtypes import COMError
+
+    if actions.keys() != names.keys():
+        return False
+    roles = pet_registry.load()
+    try:
+        for form, (accessible, child) in actions.items():
+            if accessible.accRole(child) not in ACTION_ROLES or not accessible.accDefaultAction(child):
+                return False
+            name = accessible.accName(child) or ''
+            matches = {candidate for candidate in names if pet_registry.matches(candidate, name, roles)}
+            if matches != {form}:
+                return False
+    except (COMError, KeyError):
+        return False
+    return True
+
+
 def semantic_action(hwnd, pattern):
     """Setup navigation across Chromium menu-item/button role differences."""
     import re

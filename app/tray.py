@@ -38,6 +38,10 @@ def pet_ready(state):
             and state.get('form') in ('feibi', 'feiba'))
 
 
+def tooltip(state):
+    return (f"菲比/菲八 {state.get('version', '')} · {state.get('hotkey', 'F8')} · " + status_label(state))[:127]
+
+
 class Tray:
     def __init__(self, events):
         self.events = events
@@ -47,6 +51,7 @@ class Tray:
         self.error = None
         self.hwnd = None
         self.registered = False
+        self.posted_tip = None
         self.icon_loaded = False
         self.thread = threading.Thread(target=self.run, daemon=True)
 
@@ -57,12 +62,16 @@ class Tray:
     def update(self, state):
         with self.lock:
             self.state = state.copy()
-        if self.hwnd:
-            self.user.PostMessageW(self.hwnd, 0x8002, 0, 0)
+            tip = tooltip(state)
+            if self.hwnd and (tip != self.posted_tip or not self.registered):
+                if self.user.PostMessageW(self.hwnd, 0x8002, 0, 0):
+                    self.posted_tip = tip
 
     def close(self):
-        if self.hwnd:
-            self.user.PostMessageW(self.hwnd, 0x0010, 0, 0)
+        with self.lock:
+            hwnd = self.hwnd
+        if hwnd:
+            self.user.PostMessageW(hwnd, 0x0010, 0, 0)
             self.thread.join(timeout=2)
 
     def run(self):
@@ -71,6 +80,9 @@ class Tray:
         except Exception as error:
             self.error = str(error)
         finally:
+            with self.lock:
+                self.hwnd = None
+                self.registered = False
             self.ready.set()
 
     def loop(self):
@@ -116,8 +128,7 @@ class Tray:
         self.icon_loaded = bool(icon)
         def notify(add=False):
             with self.lock:
-                state = self.state.copy()
-            self.data.tip = (f"菲比/菲八 {state.get('version', '')} · {state.get('hotkey', 'F8')} · " + status_label(state))[:127]
+                self.data.tip = tooltip(self.state)
             self.data.icon = icon or u.LoadIconW(None, 32516)
             operation = 0 if add or not self.registered else 1
             self.registered = bool(shell.Shell_NotifyIconW(operation, ctypes.byref(self.data)))
