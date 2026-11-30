@@ -69,6 +69,14 @@ class SetupInputTests(unittest.TestCase):
         self.assertLess(self.clock, .24)
         self.menu.Expand.assert_not_called()
 
+    def test_rebuild_keeps_the_unchanged_input_tick(self):
+        self.intent['captured'] = -17
+        with patch.object(background, 'same_foreground', return_value=True), \
+             patch.object(background, 'input_tick', side_effect=lambda user: 10 if self.clock < .08 else 20):
+            with self.assertRaisesRegex(RuntimeError, '后续输入'):
+                background.wait_for_setup_menu(self.windows, Mock(), self.intent, require_same_input=True)
+        self.menu.Expand.assert_not_called()
+
     def test_hotkey_held_down_does_not_lease_the_menu(self):
         self.windows.user32.GetAsyncKeyState.side_effect = lambda vk: 0x8000 if self.clock < .6 else 0
         with patch.object(background, 'same_foreground', return_value=True), \

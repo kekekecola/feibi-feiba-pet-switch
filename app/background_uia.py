@@ -27,6 +27,7 @@ PARKED_STYLES = 0x00080000 | 0x08000000 | 0x80 | 0x20
 CARD_SCAN_INTERVAL = .8
 PREPARED_CARDS_MAX_AGE = .6
 FOREGROUND_GRACE_SECONDS = .35
+HELPER_RETRY_MAX_AGE = 30
 _next_recovery_scan = 0
 
 
@@ -36,6 +37,14 @@ class ParkingError(RuntimeError):
         self.details = {'kind': 'helper_parking', 'reason': reason}
         if window:
             self.details.update(rect=list(window.rect), dpi=window.dpi, exstyle=window.exstyle)
+
+
+class SetupRouteUnavailable(RuntimeError):
+    """The helper never exposed navigation or usable pet cards."""
+
+    def __init__(self):
+        super().__init__('辅助 GPT 窗口尚未加载完成。')
+        self.details = {'kind': 'helper_not_ready', 'reason': 'setup_route_unavailable'}
 
 
 def api():
@@ -410,11 +419,13 @@ def wait_for_original_foreground(windows, intent, expected_input, deadline):
     raise RuntimeError('前台窗口已变化，已取消本次连接。')
 
 
-def wait_for_setup_menu(windows, root, intent):
+def wait_for_setup_menu(windows, root, intent, *, require_same_input=False):
     """Wait under the original foreground window before opening the menu once."""
     from comtypes import COMError
     user = windows.user32
     deadline = time.monotonic() + 6
+    if require_same_input:
+        deadline = min(deadline, intent['captured'] + HELPER_RETRY_MAX_AGE)
     previous_tick = None
     quiet_since = time.monotonic()
     pattern = None
@@ -428,6 +439,8 @@ def wait_for_setup_menu(windows, root, intent):
         tick = input_tick(user)
         if tick is None:
             raise RuntimeError('无法确认当前输入状态。')
+        if require_same_input and tick != intent['input']:
+            raise RuntimeError('检测到后续输入，已取消重建辅助连接。')
         key_down = trigger_vk and user.GetAsyncKeyState(trigger_vk) & 0x8000
         if key_down or tick != previous_tick:
             previous_tick = tick
@@ -453,15 +466,17 @@ def wait_for_setup_menu(windows, root, intent):
     raise RuntimeError('输入持续变化，已取消本次连接。')
 
 
-def provision(intent):
+def provision(intent, *, retry=False):
     started = time.perf_counter()
     windows, _ = api()
     user = windows.user32
-    if time.monotonic() - intent['captured'] > 10:
+    if time.monotonic() - intent['captured'] > (HELPER_RETRY_MAX_AGE if retry else 10):
         raise RuntimeError('首次连接时请在 Codex 前台按 F8。')
+    if retry and not still_user_request(windows, intent):
+        raise RuntimeError('原窗口或输入已变化，已取消重建辅助连接。')
     wait_for_original_foreground(windows, intent, intent['input'], time.monotonic() + FOREGROUND_GRACE_SECONDS)
     root = native.automation().ControlFromHandle(intent['hwnd'])
-    pattern, intent = wait_for_setup_menu(windows, root, intent)
+    pattern, intent = wait_for_setup_menu(windows, root, intent, require_same_input=retry)
     input_ready = time.perf_counter()
     lease = intent | {'expires':time.time()+65}
     MENU_LEASE.write_text(json.dumps(lease), encoding='utf-8')
@@ -539,17 +554,29 @@ def prepared_result(helper, actions, target, capture_cards, reused):
         return actions[target]
     if capture_cards:
         collected_at = time.monotonic()
-        try:
-            selected_id = native.preferences().get('selected-avatar-id')
-        except (OSError, ValueError):
-            return None
+        selected_id = selected_pet_id()
         if selected_id:
             return PreparedCards(helper.hwnd, helper.pid, selected_id, collected_at, actions)
         return None
     return {'prepared': True, 'hwnd': helper.hwnd, 'reused': reused}
 
 
-def prepare(intent=None, *, capture_cards=False):
+def selected_pet_id():
+    try:
+        return native.preferences().get('selected-avatar-id')
+    except (OSError, ValueError):
+        return None
+
+
+def finish_new_helper(helper, focus_intent, capture_cards):
+    try:
+        return finish_prepare(helper, allow_created_foreground=True, capture_cards=capture_cards,
+                              focus_intent=focus_intent)
+    finally:
+        cleanup_connection_menu()
+
+
+def prepare(intent=None, *, capture_cards=False, on_helper_retry=None):
     helper = owned_window()
     if helper is not None and intent and intent.get('replace_helper'):
         windows, _ = api()
@@ -563,12 +590,36 @@ def prepare(intent=None, *, capture_cards=False):
     if helper is None:
         if intent is None:
             raise RuntimeError('尚未连接。在 Codex 前台按 F8 可尝试一次。')
+        source_pet_id = selected_pet_id()
         helper, focus_intent = provision(intent)
         try:
-            return finish_prepare(helper, allow_created_foreground=True, capture_cards=capture_cards,
-                                  focus_intent=focus_intent)
-        finally:
-            cleanup_connection_menu()
+            return finish_new_helper(helper, focus_intent, capture_cards)
+        except SetupRouteUnavailable:
+            # Only a never-ready helper can be replaced within this press.
+            # Preserve the already-settled input tick and original request age.
+            windows, _ = api()
+            if (time.monotonic() - focus_intent['captured'] > HELPER_RETRY_MAX_AGE
+                    or not still_user_request(windows, focus_intent)
+                    or not source_pet_id or selected_pet_id() != source_pet_id):
+                logging.info('Blank helper left untouched: original input, foreground, pet or request age changed')
+                raise
+            identity = {'hwnd': helper.hwnd, 'pid': focus_intent['pid'], 'original_main_hwnd': focus_intent['hwnd']}
+            if not window_from_state(windows, identity) or not still_user_request(windows, focus_intent):
+                logging.info('Blank helper left untouched: ownership or original request changed')
+                raise
+            close(helper)
+            if (window_from_state(windows, identity) or owned_window(recover=False)
+                    or not still_user_request(windows, focus_intent) or selected_pet_id() != source_pet_id):
+                logging.info('Helper replacement stopped: helper still exists or original request changed')
+                raise
+            logging.info('Blank helper closed; rebuilding once within the original switch request')
+            if on_helper_retry is not None:
+                on_helper_retry()
+            replacement, replacement_intent = provision(focus_intent, retry=True)
+            result = finish_new_helper(replacement, replacement_intent, capture_cards)
+            if selected_pet_id() != source_pet_id:
+                raise RuntimeError('重建连接期间原生宠物已变化，已取消本次换装。')
+            return result
     try:
         actions = msaa_controls.pet_actions(helper.hwnd, native.PET_NAMES)
     except RuntimeError as error:
@@ -811,6 +862,8 @@ def _finish_prepare(helper, target=None, fresh_helper=False, *, capture_cards=Fa
     # usable route rather than treating its temporary blank tree as menu failure.
     started = time.monotonic()
     deadline = started + (16 if fresh_helper else 10)
+    refresh_at = started + 8 if fresh_helper else deadline
+    root_refreshed = False
     # While a new renderer loads, probe its route often and leave more time
     # between expensive whole-tree scans. Keep the existing path for a reused window.
     card_scan_interval = 2.4 if fresh_helper else CARD_SCAN_INTERVAL
@@ -823,12 +876,21 @@ def _finish_prepare(helper, target=None, fresh_helper=False, *, capture_cards=Fa
         nonlocal uia_seconds, uia_scans
         scan_started = time.monotonic()
         try:
-            return find_setup_route(r, ('pets', 'settings', 'profile'))
+            return find_setup_route(r, ('pets', 'settings', 'profile')) if r is not None else (None, None)
         finally:
             uia_seconds += time.monotonic() - scan_started
             uia_scans += 1
 
     while True:
+        if fresh_helper and not root_refreshed and time.monotonic() >= refresh_at:
+            root_refreshed = True
+            try:
+                refreshed = native.automation().ControlFromHandle(helper.hwnd)
+                if refreshed is not None:
+                    r = refreshed
+                    logging.info('Refreshed the accessibility root of the same helper')
+            except COMError:
+                logging.debug('The helper accessibility root is still unavailable', exc_info=True)
         # A repaired window may already have valid MSAA cards. Probe them
         # before trying to navigate away from the existing page.
         route, control = probe_route() if fresh_helper or card_scans else (None, None)
@@ -861,7 +923,7 @@ def _finish_prepare(helper, target=None, fresh_helper=False, *, capture_cards=Fa
     if actions is not None:
         return prepared_result(helper, actions, target, capture_cards, reused=True)
     if control is None:
-        raise RuntimeError('辅助 GPT 窗口尚未加载完成。')
+        raise SetupRouteUnavailable()
     if route == 'profile':
         control = navigate_setup(control, helper, 'profile', lambda timeout: setup_control(r, 'settings', timeout))
         route = 'settings'

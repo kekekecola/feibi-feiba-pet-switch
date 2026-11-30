@@ -212,7 +212,7 @@ class TransitionReadinessTests(unittest.TestCase):
             return (None, None) if now < 12 else ('profile', section)
 
         missing = msaa_controls.PetControlsError(['菲比啾比', '菲八啾比'], [], {})
-        with patch.object(background.native, 'automation'), \
+        with patch.object(background.native, 'automation') as automation, \
              patch.object(background.time, 'monotonic', side_effect=lambda: now), \
              patch.object(background.time, 'sleep', side_effect=advance), \
              patch.object(background, 'find_setup_route', side_effect=route) as routes, \
@@ -227,6 +227,7 @@ class TransitionReadinessTests(unittest.TestCase):
         self.assertLess(now, 12.2)
         self.assertGreaterEqual(routes.call_count, 50)
         self.assertLessEqual(scan.call_count, 6)
+        self.assertEqual(automation.return_value.ControlFromHandle.call_count, 2)
 
     def test_prepared_cards_avoid_a_repeat_scan_and_fall_back_if_a_control_changed(self):
         selector = background.BackgroundSelection.__new__(background.BackgroundSelection)

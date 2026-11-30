@@ -982,7 +982,8 @@ def main():
                     if action is None or request.get('intent') or not background.owned_window():
                         report(stage='background_page')
                         prepared_cards = background.prepare(intent=request.get('intent') if action else None,
-                                                            capture_cards=bool(action))
+                                                            capture_cards=bool(action),
+                                                            on_helper_retry=lambda: report(stage='background_page_retry'))
                     page_ready = time.perf_counter()
                     if not action:
                         report(stage='cg_player')

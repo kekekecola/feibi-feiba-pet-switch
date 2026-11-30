@@ -12,6 +12,7 @@ from paths import RUNTIME, VERSION
 
 STAGES = {
     'background_page': '打开后台宠物设置页',
+    'background_page_retry': '重新准备后台宠物设置页',
     'cg_player': '启动动画播放器',
     'native_window': '寻找原生宠物窗口',
     'pet_cards': '检查两张宠物卡片',
