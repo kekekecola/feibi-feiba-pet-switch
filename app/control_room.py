@@ -17,7 +17,7 @@ from tkinter import font as tkfont
 from PIL import Image, ImageTk, ImageGrab
 
 HERE = Path(__file__).resolve().parent
-from paths import RUNTIME as DATA, VERSION
+from paths import CONTROL_ROOM_WINDOW_PROPERTY, RUNTIME as DATA, VERSION
 import settings
 import diagnostics
 import tray
@@ -107,6 +107,7 @@ class ControlRoom:
         self.last_resize_frame = 0
         state=read('bridge-status.json')
         self.bridge_pid=state.get('pid') if state.get('running') else None
+        self.marked_hwnd = None
         self.feedback = '保存后约 1 秒生效，冲突时保留当前按键。'
         self.entry_value = read('bridge-status.json').get('hotkey','F8')
         self.c.bind('<ButtonPress-1>',self.drag_start)
@@ -115,6 +116,7 @@ class ControlRoom:
         self.c.bind('<Motion>',self.pointer_move)
         self.root.bind('<Configure>',self.configure_size)
         self.root.bind('<Escape>',lambda _:self.hide())
+        self.root.bind('<Destroy>', self.on_destroy, add=True)
         self.root.protocol('WM_DELETE_WINDOW',self.hide)
         self.draw()
         self.root.report_callback_exception=self.callback_error
@@ -385,7 +387,9 @@ class ControlRoom:
         self.text(278,255,'✓' if ready else '·',25,C['green'] if ready else C['muted'],anchor='center',latin=True)
         self.text(318,230,tray.status_label(state),25,bold=True)
         if state.get('phase') == 'connecting_on_press':
-            self.text(318,271,'正在准备后台窗口和宠物页面。',15,C['muted'],width=310)
+            message = ('回到刚才的 Codex 主窗口即可继续。' if state.get('stage') == 'waiting_foreground'
+                       else '正在准备后台窗口和宠物页面。')
+            self.text(318,271,message,15,C['muted'],width=310)
         elif state.get('connection_state') == 'awaiting_helper':
             self.text(318,271,'请在 Codex 前台按 '+state.get('hotkey','F8')+' 连接一次。',15,C['muted'],width=310)
         elif state.get('pending_switch'):
@@ -535,14 +539,20 @@ class ControlRoom:
 
     def show(self):
         self.dismissed=False
-        self.root.deiconify()
-        self.root.update_idletasks()
-        user=ctypes.WinDLL('user32')
+        user=ctypes.WinDLL('user32', use_last_error=True)
         user.GetAncestor.argtypes=[wintypes.HWND,wintypes.UINT];user.GetAncestor.restype=wintypes.HWND
         user.ShowWindow.argtypes=[wintypes.HWND,ctypes.c_int]
         user.SetForegroundWindow.argtypes=[wintypes.HWND]
         user.SetWindowPos.argtypes=[wintypes.HWND,wintypes.HWND,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.UINT]
-        hwnd=user.GetAncestor(self.root.winfo_id(),2)
+        previous_hwnd = user.GetAncestor(self.root.winfo_id(), 2)
+        self.mark_window(user, previous_hwnd)
+        self.root.deiconify()
+        self.root.update_idletasks()
+        hwnd = user.GetAncestor(self.root.winfo_id(), 2)
+        if hwnd != previous_hwnd:
+            self.mark_window(user, hwnd)
+        if not hwnd:
+            return
         get=user.GetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p)==8 else user.GetWindowLongW
         put=user.SetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p)==8 else user.SetWindowLongW
         get.argtypes=[wintypes.HWND,ctypes.c_int];get.restype=ctypes.c_ssize_t
@@ -553,6 +563,37 @@ class ControlRoom:
         user.SetWindowPos(hwnd,wintypes.HWND(-2),0,0,0,0,0x53)
         user.SetForegroundWindow(hwnd)
         self.root.lift();self.root.focus_force()
+
+    def mark_window(self, user, hwnd):
+        valid_pid = type(self.bridge_pid) is int and 0 < self.bridge_pid <= 0xFFFFFFFF
+        if self.marked_hwnd and (hwnd != self.marked_hwnd or not valid_pid):
+            self.remove_window_marker(user)
+        if not hwnd or not valid_pid:
+            return
+        user.SetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.HANDLE]
+        user.SetPropW.restype = wintypes.BOOL
+        if user.SetPropW(hwnd, CONTROL_ROOM_WINDOW_PROPERTY, self.bridge_pid):
+            self.marked_hwnd = hwnd
+        else:
+            logging.warning('Could not mark the control-room window: %s', ctypes.get_last_error())
+
+    def remove_window_marker(self, user):
+        hwnd, self.marked_hwnd = self.marked_hwnd, None
+        if not hwnd:
+            return
+        pid = wintypes.DWORD()
+        user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value != os.getpid():
+            return
+        user.RemovePropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+        user.RemovePropW.restype = wintypes.HANDLE
+        user.RemovePropW(hwnd, CONTROL_ROOM_WINDOW_PROPERTY)
+
+    def on_destroy(self, event):
+        if event.widget is self.root and self.marked_hwnd:
+            self.remove_window_marker(ctypes.WinDLL('user32'))
 
     def heartbeat(self):
         user=ctypes.WinDLL('user32')
@@ -598,7 +639,7 @@ class ControlRoom:
             self.update_connection_badge(state)
         if self.root.state()!='withdrawn' and self.tab!=0 and not self.detail and not self.busy and not self.resizing:
             state=read('bridge-status.json');updater=read('update-status.json')
-            snapshot=tuple(state.get(k) for k in ('phase','form','hotkey','version','error','last_switch_failure',
+            snapshot=tuple(state.get(k) for k in ('phase','stage','form','hotkey','version','error','last_switch_failure',
                 'hotkey_registered','hotkey_error','connection_state','switch_ready','pending_switch','pending_switch_notice'))+tuple(updater.get(k) for k in ('phase','installed_version','latest_version','error'))
             if snapshot!=self.last_snapshot:
                 self.last_snapshot=snapshot

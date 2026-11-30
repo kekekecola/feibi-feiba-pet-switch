@@ -1,11 +1,13 @@
+from contextlib import nullcontext
 from pathlib import Path
+import io
 import json
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app'))
 from isolated_calls import ClientClosed, WarmWorker
 import cg_ipc
@@ -22,24 +24,50 @@ for line in sys.stdin:
 
 
 class WarmWorkerTests(unittest.TestCase):
-    def test_prestarted_player_is_waited_for_without_a_second_launch(self):
-        states = ({'running': False}, {'running': True, 'preview': False})
-        with patch.object(bridge.control, 'status', side_effect=states), \
+    def test_running_player_is_reused_without_another_launch(self):
+        with patch.object(bridge.control, 'status', return_value={'running': True, 'preview': False}), \
              patch.object(bridge, 'start_cg') as start:
-            bridge.ensure_cg(prestarted=True)
+            bridge.ensure_cg()
         start.assert_not_called()
 
-    def test_failed_setup_stops_own_player_before_recovering_native(self):
+    def test_worker_does_not_launch_cg_when_helper_preparation_fails(self):
+        request = {'job': 'test-job', 'action': 'toggle', 'token': 'a' * 32, 'intent': {'hwnd': 17}}
+        automation = Mock()
+        automation.UIAutomationInitializerInThread.return_value = nullcontext()
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(bridge, 'RUNTIME', Path(folder)), \
+             patch.object(bridge.sys, 'argv', ['native_bridge.py', '--worker-server']), \
+             patch.object(bridge.sys, 'stdin', io.StringIO(json.dumps(request) + '\n')), \
+             patch.object(bridge.sys, 'stdout', output), \
+             patch.object(bridge.sys, 'coinit_flags', create=True), \
+             patch.object(output, 'reconfigure', create=True), \
+             patch.object(bridge.native, 'dpi_awareness'), \
+             patch.object(bridge.native, 'automation', return_value=automation), \
+             patch.object(bridge.maintenance, 'configure_logging'), \
+             patch.object(bridge.background, 'prepare', side_effect=TimeoutError('setup timed out')), \
+             patch.object(bridge, 'ensure_cg') as ensure_cg, \
+             patch.object(bridge, 'start_cg') as start_cg, \
+             self.assertLogs(level='ERROR'):
+            self.assertEqual(bridge.main(), 1)
+        ensure_cg.assert_not_called()
+        start_cg.assert_not_called()
+        messages = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(messages, [
+            {'ready': True},
+            {'job': 'test-job', 'error': 'setup timed out', 'control_details': None},
+        ])
+
+    def test_bridge_hides_cg_before_restoring_native_on_worker_failure(self):
         service = bridge.Bridge.__new__(bridge.Bridge)
         service.lock = threading.RLock()
         service.busy = True
         service.update, service.ack, service.pool = Mock(), Mock(), Mock()
         service.pool.run.side_effect = TimeoutError('setup timed out')
         actions = Mock()
-        actions.player.poll.return_value = None
         with tempfile.TemporaryDirectory() as folder, \
              patch.object(bridge, 'RUNTIME', Path(folder)), \
-             patch.object(bridge, 'start_cg', return_value=actions.player), \
+             patch.object(bridge, 'start_cg') as start_cg, \
              patch.object(bridge, 'hide_cg', side_effect=actions.hide), \
              patch.object(bridge, 'cg_visible', return_value=False), \
              patch.object(bridge.background, 'release_helper_focus'), \
@@ -48,9 +76,8 @@ class WarmWorkerTests(unittest.TestCase):
              patch.object(bridge.native, 'selected_form', return_value='feibi'), \
              self.assertLogs(level='ERROR'):
             service.worker('toggle', None, {'hwnd': 17})
-        self.assertTrue(service.pool.run.call_args.kwargs['cg_prestarted'])
-        self.assertLess(actions.mock_calls.index(unittest.mock.call.player.terminate()),
-                        actions.mock_calls.index(unittest.mock.call.restore(False)))
+        start_cg.assert_not_called()
+        self.assertEqual(actions.mock_calls, [call.hide(), call.restore(False)])
         self.assertEqual(service.ack.call_args.args[1], 'failed')
 
     def test_two_calls_reuse_one_process(self):

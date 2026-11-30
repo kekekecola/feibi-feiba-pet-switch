@@ -13,6 +13,7 @@ from paths import RUNTIME, VERSION
 STAGES = {
     'background_page': '打开后台宠物设置页',
     'background_page_retry': '重新准备后台宠物设置页',
+    'waiting_foreground': '等待回到 Codex 主窗口',
     'cg_player': '启动动画播放器',
     'native_window': '寻找原生宠物窗口',
     'pet_cards': '检查两张宠物卡片',
@@ -35,6 +36,8 @@ def summary(state, heartbeat_fresh, running):
     if state.get('error'):
         stage = STAGES.get(state.get('stage'), STAGES.get(failure.get('stage'), '后台连接'))
         return stage + '失败。' + state['error']
+    if state.get('phase') == 'connecting_on_press' and state.get('stage') == 'waiting_foreground':
+        return status_label(state) + '。'
     if failure:
         return '上次切换在「' + STAGES.get(failure.get('stage'), '准备切换') + '」阶段未完成。'
     if state.get('phase') == 'sleeping':

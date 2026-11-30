@@ -69,12 +69,11 @@ class WarmWorker:
             except queue.Empty:
                 continue
 
-    def run(self, action, progress_token, timeout, intent=None, cg_prestarted=False, cancelled=None):
+    def run(self, action, progress_token, timeout, intent=None, cancelled=None):
         try:
             self.start(cancelled)
             job = uuid.uuid4().hex
-            self.process.stdin.write(json.dumps(dict(job=job, action=action, token=progress_token,
-                                                    intent=intent, cg_prestarted=cg_prestarted))+'\n')
+            self.process.stdin.write(json.dumps(dict(job=job, action=action, token=progress_token, intent=intent))+'\n')
             self.process.stdin.flush()
             message = self.receive(timeout, cancelled)
             if message.get('job') != job:

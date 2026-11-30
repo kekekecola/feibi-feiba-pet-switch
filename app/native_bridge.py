@@ -126,13 +126,12 @@ def start_cg():
                             stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def ensure_cg(allow_start=True, prestarted=False):
+def ensure_cg(allow_start=True):
     state = control.status()
     if not state.get("running"):
         if not allow_start:
             raise RuntimeError("CG 辅助层未就绪，请重新启动 F8 切换器。当前画面保持不变。")
-        if not prestarted:
-            start_cg()
+        start_cg()
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             state = control.status()
@@ -564,6 +563,7 @@ class Bridge:
                 self.next_manual_reconnect = time.monotonic() + 3
                 intent['replace_helper'] = bool(replace)
                 intent['trigger_vk'] = settings.parse_hotkey(self.state.get('hotkey', 'F8'))[2]
+                intent['bridge_pid'] = os.getpid()
             self.connection_pid = intent.get('pid') if intent else helper.pid
             self.busy = True
             self.update(phase='connecting_on_press' if intent else 'preparing',
@@ -617,7 +617,6 @@ class Bridge:
             self.request(action, pending.command_id)
 
     def worker(self, action, command_id, intent=None):
-        started_player = None
         host_closed = False
         try:
             # COM calls cannot reliably be cancelled in a Python thread. Keep
@@ -637,14 +636,8 @@ class Bridge:
                 if not session:
                     raise isolated_calls.ClientClosed('Codex 进程已退出，已结束本次切换。')
                 cancelled = client_close_check(host_pid, session)
-            if intent and not control.status().get('running'):
-                try:
-                    started_player = start_cg()
-                except OSError:
-                    logging.warning('Could not start CG alongside the helper setup; worker will retry', exc_info=True)
             timeout = COLD_CONNECTION_TIMEOUT_SECONDS if intent else (35 if not action else 22)
-            result = self.pool.run(action, token, timeout=timeout,
-                                   intent=intent, cg_prestarted=started_player is not None, cancelled=cancelled)
+            result = self.pool.run(action, token, timeout=timeout, intent=intent, cancelled=cancelled)
             if action:
                 result['worker_total_ms'] = round((time.perf_counter()-worker_started)*1000, 1)
                 first_cg_at = result.pop('first_cg_at', None)
@@ -679,12 +672,6 @@ class Bridge:
                 hide_cg()
             except Exception:
                 logging.exception('CG hide failed during worker recovery')
-            if started_player is not None and started_player.poll() is None:
-                try:
-                    started_player.terminate()
-                    started_player.wait(timeout=3)
-                except (OSError, subprocess.TimeoutExpired):
-                    logging.exception('Could not stop the player started for the failed request')
             try:
                 recovery_journal.recover(cg_visible())
                 background.release_helper_focus()
@@ -983,11 +970,13 @@ def main():
                         report(stage='background_page')
                         prepared_cards = background.prepare(intent=request.get('intent') if action else None,
                                                             capture_cards=bool(action),
-                                                            on_helper_retry=lambda: report(stage='background_page_retry'))
+                                                            on_helper_retry=lambda: report(stage='background_page_retry'),
+                                                            on_foreground_wait=lambda paused: report(
+                                                                stage='waiting_foreground' if paused else 'background_page'))
                     page_ready = time.perf_counter()
-                    if not action:
-                        report(stage='cg_player')
-                    ensure_cg(prestarted=request.get('cg_prestarted', False))
+                    # Start the player only after foreground-sensitive recovery is finished.
+                    report(stage='cg_player')
+                    ensure_cg()
                     if request.get('intent'):
                         logging.info('First connection: background_page_ms=%.0f cg_ready_ms=%.0f',
                                      (page_ready - setup_started) * 1000, (time.perf_counter() - page_ready) * 1000)

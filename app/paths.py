@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
+CONTROL_ROOM_WINDOW_PROPERTY = 'FeibiHatSwitchControlRoomBridgePid'
 
 
 def runtime_directory(app_dir):

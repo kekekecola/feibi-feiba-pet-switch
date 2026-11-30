@@ -19,6 +19,8 @@ def status_label(state):
         return '快捷键异常'
     phase = state.get('phase')
     if phase == 'connecting_on_press':
+        if state.get('stage') == 'waiting_foreground':
+            return '回到 Codex，无需再按'
         if state.get('stage') == 'background_page_retry':
             return '正在重建连接，无需再按'
         return '正在连接，无需再按'

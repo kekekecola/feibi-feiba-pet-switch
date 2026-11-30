@@ -91,6 +91,59 @@ class LocalUiWakeTests(unittest.TestCase):
             self.assertEqual(latest['page'], 'hotkeys')
         room.assert_not_called()
 
+    def test_control_room_marks_the_root_window_before_showing_it(self):
+        room = control_room.ControlRoom.__new__(control_room.ControlRoom)
+        room.root = Mock()
+        room.bridge_pid = 123
+        room.marked_hwnd = None
+        user = Mock()
+        user.GetAncestor.return_value = 456
+        user.GetWindowLongW.return_value = user.GetWindowLongPtrW.return_value = 0
+        order = []
+        user.SetPropW.side_effect = lambda *args: order.append(('marker', *args)) or True
+        room.root.deiconify.side_effect = lambda: order.append(('show',))
+        user.SetForegroundWindow.side_effect = lambda hwnd: order.append(('activate', hwnd))
+
+        with patch.object(control_room.ctypes, 'WinDLL', return_value=user):
+            room.show()
+
+        self.assertEqual(order, [
+            ('marker', 456, paths.CONTROL_ROOM_WINDOW_PROPERTY, 123),
+            ('show',),
+            ('activate', 456),
+        ])
+
+    def test_window_marker_is_not_added_for_an_invalid_bridge_pid(self):
+        room = control_room.ControlRoom.__new__(control_room.ControlRoom)
+        room.marked_hwnd = None
+        user = Mock()
+        for invalid_pid in (None, True, -1, '123'):
+            room.bridge_pid = invalid_pid
+            room.mark_window(user, 456)
+        user.SetPropW.assert_not_called()
+
+    def test_destroy_removes_only_the_marker_from_an_owned_window(self):
+        room = control_room.ControlRoom.__new__(control_room.ControlRoom)
+        room.root = Mock()
+        for pid in (os.getpid(), os.getpid() + 1):
+            with self.subTest(pid=pid):
+                room.marked_hwnd = 456
+                user = Mock()
+                user.GetWindowThreadProcessId.side_effect = lambda hwnd, owner: setattr(owner._obj, 'value', pid)
+                with patch.object(control_room.ctypes, 'WinDLL', return_value=user):
+                    room.on_destroy(Mock(widget=room.root))
+                if pid == os.getpid():
+                    user.RemovePropW.assert_called_once_with(456, paths.CONTROL_ROOM_WINDOW_PROPERTY)
+                else:
+                    user.RemovePropW.assert_not_called()
+                self.assertIsNone(room.marked_hwnd)
+
+    def test_waiting_to_return_to_codex_tells_the_user_not_to_press_again(self):
+        state = {'phase': 'connecting_on_press', 'stage': 'waiting_foreground',
+                 'last_switch_failure': {'stage': 'native_selection'}}
+        self.assertEqual(control_room.tray.status_label(state), '回到 Codex，无需再按')
+        self.assertEqual(control_room.diagnostics.summary(state, True, True), '回到 Codex，无需再按。')
+
     def test_heartbeat_retries_brief_sharing_denial_and_cleans_temp(self):
         replace = os.replace
         attempts = []

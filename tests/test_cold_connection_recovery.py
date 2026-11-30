@@ -2,7 +2,7 @@ from pathlib import Path
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 import background_uia as background
@@ -23,6 +23,7 @@ class ColdConnectionRecoveryTests(unittest.TestCase):
             'cleanup_connection_menu': {},
             'selected_pet_id': dict(return_value='pet_source'),
             'api': dict(return_value=(self.windows, Mock())),
+            'settle_helper_retry': dict(return_value=self.settled),
             'still_user_request': dict(return_value=True),
             'window_from_state': dict(side_effect=[self.first, None]),
             'close': {},
@@ -40,21 +41,23 @@ class ColdConnectionRecoveryTests(unittest.TestCase):
         on_retry = Mock()
         self.assertIs(background.prepare(self.intent, capture_cards=True, on_helper_retry=on_retry), self.actions)
         self.assertEqual(order.mock_calls, [
-            call.provision(self.intent),
-            call.finish(self.first, allow_created_foreground=True, capture_cards=True, focus_intent=self.settled),
+            call.provision(self.intent, on_foreground_wait=None),
+            call.finish(self.first, allow_created_foreground=True, capture_cards=True, focus_intent=self.settled,
+                        left_main=ANY),
             call.cleanup(),
             call.close(self.first),
             call.provision(self.settled, retry=True),
-            call.finish(self.replacement, allow_created_foreground=True, capture_cards=True, focus_intent=self.settled),
+            call.finish(self.replacement, allow_created_foreground=True, capture_cards=True, focus_intent=self.settled,
+                        left_main=None),
             call.cleanup(),
         ])
         on_retry.assert_called_once_with()
 
-    def test_changed_foreground_or_input_prevents_rebuilding(self):
-        self.still_user_request.return_value = False
+    def test_no_quiet_foreground_lease_prevents_rebuilding(self):
+        self.settle_helper_retry.return_value = None
         with self.assertRaises(background.SetupRouteUnavailable):
             background.prepare(self.intent)
-        self.provision.assert_called_once_with(self.intent)
+        self.provision.assert_called_once_with(self.intent, on_foreground_wait=None)
         self.close.assert_not_called()
 
     def test_previous_helper_must_be_gone_before_reopening_the_menu(self):
@@ -62,7 +65,7 @@ class ColdConnectionRecoveryTests(unittest.TestCase):
         with self.assertRaises(background.SetupRouteUnavailable):
             background.prepare(self.intent)
         self.close.assert_called_once_with(self.first)
-        self.provision.assert_called_once_with(self.intent)
+        self.provision.assert_called_once_with(self.intent, on_foreground_wait=None)
 
     def test_failed_replacement_cannot_create_a_third_helper(self):
         self.finish_prepare.side_effect = [background.SetupRouteUnavailable(), background.SetupRouteUnavailable()]
@@ -82,4 +85,4 @@ class ColdConnectionRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '后台导航没有响应'):
             background.prepare(self.intent)
         self.close.assert_not_called()
-        self.provision.assert_called_once_with(self.intent)
+        self.provision.assert_called_once_with(self.intent, on_foreground_wait=None)

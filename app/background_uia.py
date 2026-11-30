@@ -18,7 +18,7 @@ import native_uia as native
 import msaa_controls
 import ui_labels
 
-from paths import RUNTIME
+from paths import CONTROL_ROOM_WINDOW_PROPERTY, RUNTIME
 STATE = RUNTIME / "background-settings.json"
 MENU_LEASE = RUNTIME / "connect-menu.json"
 MARKER = "FeibiNativeBackgroundSettings"
@@ -27,7 +27,14 @@ PARKED_STYLES = 0x00080000 | 0x08000000 | 0x80 | 0x20
 CARD_SCAN_INTERVAL = .8
 PREPARED_CARDS_MAX_AGE = .6
 FOREGROUND_GRACE_SECONDS = .35
+TASKBAR_WAIT_SECONDS = 12
+TASKBAR_WINDOW_CLASSES = frozenset({
+    'Shell_TrayWnd', 'Shell_SecondaryTrayWnd', 'NotifyIconOverflowWindow',
+    'TopLevelWindowForOverflowXamlIsland',
+})
 HELPER_RETRY_MAX_AGE = 30
+RETRY_QUIET_SECONDS = .75
+RETRY_QUIET_BUDGET = 2
 _next_recovery_scan = 0
 
 
@@ -52,6 +59,8 @@ def api():
     u = windows.user32
     u.GetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
     u.GetPropW.restype = wintypes.HANDLE
+    u.GetShellWindow.argtypes = []
+    u.GetShellWindow.restype = wintypes.HWND
     u.SetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.HANDLE]
     u.SetPropW.restype = wintypes.BOOL
     u.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
@@ -286,6 +295,13 @@ class LastInput(ctypes.Structure):
     _fields_ = [('size', wintypes.DWORD), ('tick', wintypes.DWORD)]
 
 
+class GuiThreadInfo(ctypes.Structure):
+    _fields_ = [('size', wintypes.DWORD), ('flags', wintypes.DWORD),
+                ('active', wintypes.HWND), ('focus', wintypes.HWND), ('capture', wintypes.HWND),
+                ('menu', wintypes.HWND), ('move_size', wintypes.HWND), ('caret', wintypes.HWND),
+                ('caret_rect', wintypes.RECT)]
+
+
 def input_tick(user):
     state = LastInput(ctypes.sizeof(LastInput), 0)
     user.GetLastInputInfo.argtypes = [ctypes.POINTER(LastInput)]
@@ -353,28 +369,97 @@ def return_original_focus(windows, intent, helper_hwnd):
 
 
 @contextmanager
-def preserve_setup_focus(windows, helper, intent):
+def preserve_setup_focus(windows, helper, intent, *, left_main=None):
     if not intent or intent['pid'] != helper.pid or intent['hwnd'] == helper.hwnd:
         yield
         return
     stop = threading.Event()
     user = windows.user32
 
+    def observe_focus():
+        foreground = user.GetForegroundWindow()
+        if left_main is not None and foreground and foreground not in (intent['hwnd'], helper.hwnd):
+            if can_pause_for_foreground(windows, intent, foreground):
+                return True
+            left_main.set()
+            return False
+        return_original_focus(windows, intent, helper.hwnd)
+        return True
+
     def watch_focus():
         while not stop.wait(.04):
-            if input_tick(user) != intent['input']:
+            if left_main is None and input_tick(user) != intent['input']:
                 return
-            return_original_focus(windows, intent, helper.hwnd)
+            if not observe_focus():
+                return
 
     watcher = threading.Thread(target=watch_focus, daemon=True)
     watcher.start()
     try:
-        return_original_focus(windows, intent, helper.hwnd)
+        observe_focus()
         yield
     finally:
         stop.set()
         watcher.join(timeout=.2)
-        return_original_focus(windows, intent, helper.hwnd)
+        observe_focus()
+
+
+def main_window_idle(windows, intent):
+    user = windows.user32
+    thread_id = user.GetWindowThreadProcessId(intent['hwnd'], None)
+    if not thread_id:
+        return False
+    info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+    user.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GuiThreadInfo)]
+    user.GetGUIThreadInfo.restype = wintypes.BOOL
+    # GUI_INMOVESIZE | GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE
+    return (bool(user.GetGUIThreadInfo(thread_id, ctypes.byref(info)))
+            and info.active == intent['hwnd'] and not info.flags & 0x1E and not info.capture)
+
+
+def settle_helper_retry(windows, intent, left_main, *, on_foreground_wait=None):
+    """Allow earlier input in the same window, then establish a strict quiet lease."""
+    user = windows.user32
+    now = time.monotonic()
+    if left_main.is_set():
+        logging.info('Helper retry skipped: foreground left the original Codex window')
+        return None
+    if not same_foreground(windows, intent):
+        if not can_pause_for_foreground(windows, intent, user.GetForegroundWindow()):
+            logging.info('Helper retry skipped: foreground left the original Codex window')
+            return None
+        try:
+            wait_for_original_foreground(windows, intent, intent['input'], now,
+                                         taskbar_deadline=min(now + 6, intent['captured'] + HELPER_RETRY_MAX_AGE),
+                                         on_foreground_wait=on_foreground_wait)
+        except RuntimeError:
+            return None
+        now = time.monotonic()
+    deadline = min(now + RETRY_QUIET_BUDGET, intent['captured'] + HELPER_RETRY_MAX_AGE)
+    previous_tick = None
+    quiet_since = now
+    while time.monotonic() < deadline:
+        if left_main.is_set() or not same_foreground(windows, intent):
+            logging.info('Helper retry skipped: foreground left the original Codex window')
+            return None
+        tick = input_tick(user)
+        if tick is None:
+            break
+        now = time.monotonic()
+        if not main_window_idle(windows, intent):
+            quiet_since = now
+        elif tick == intent['input'] or (tick == previous_tick and now - quiet_since >= RETRY_QUIET_SECONDS):
+            settled = intent | {'input': tick}
+            if still_user_request(windows, settled):
+                logging.info('Helper retry authorized with original foreground and quiet input (input_changed=%s)',
+                             tick != intent['input'])
+                return settled
+        elif tick != previous_tick:
+            quiet_since = now
+        previous_tick = tick
+        time.sleep(.05)
+    logging.info('Helper retry skipped: input remained active or the original request expired')
+    return None
 
 
 def cleanup_connection_menu():
@@ -399,17 +484,62 @@ def cleanup_connection_menu():
         MENU_LEASE.unlink(missing_ok=True)
 
 
-def wait_for_original_foreground(windows, intent, expected_input, deadline):
-    """Allow the original foreground to return on its own, under the same input."""
+def can_pause_for_foreground(windows, intent, hwnd):
+    if not hwnd:
+        return False
+    user = windows.user32
+    bridge_pid = intent.get('bridge_pid')
+    if bridge_pid and user.GetPropW(hwnd, CONTROL_ROOM_WINDOW_PROPERTY) == bridge_pid:
+        return True
+    name = ctypes.create_unicode_buffer(128)
+    if not user.GetClassNameW(hwnd, name, len(name)) or name.value not in TASKBAR_WINDOW_CLASSES:
+        return False
+    shell = user.GetShellWindow()
+    if not shell:
+        return False
+    shell_pid, window_pid = wintypes.DWORD(), wintypes.DWORD()
+    return (bool(user.GetWindowThreadProcessId(shell, ctypes.byref(shell_pid)))
+            and bool(user.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid)))
+            and shell_pid.value != 0 and shell_pid.value == window_pid.value)
+
+
+def wait_for_original_foreground(windows, intent, expected_input, deadline, *,
+                                 taskbar_deadline=None, on_foreground_wait=None):
+    """Keep an accepted initial press pending while the taskbar is in front."""
     if same_foreground(windows, intent):
-        return
+        return False
     user = windows.user32
     grace_end = min(deadline, time.monotonic() + FOREGROUND_GRACE_SECONDS)
-    while time.monotonic() < grace_end and input_tick(user) == expected_input:
-        if same_foreground(windows, intent) and input_tick(user) == expected_input:
-            logging.info('Original Codex foreground returned during connection')
-            return
-        time.sleep(.04)
+    paused = False
+    try:
+        while True:
+            now = time.monotonic()
+            foreground = user.GetForegroundWindow()
+            if paused and now >= taskbar_deadline:
+                break
+            if same_foreground(windows, intent):
+                if paused and main_window_idle(windows, intent):
+                    logging.info('Original Codex window resumed the pending F8')
+                    return True
+                if not paused:
+                    if now < grace_end and input_tick(user) == expected_input:
+                        logging.info('Original Codex foreground returned during connection')
+                        return False
+                    break
+            elif (taskbar_deadline is not None and now < taskbar_deadline
+                  and can_pause_for_foreground(windows, intent, foreground)):
+                if not paused:
+                    paused = True
+                    logging.info('Pending F8 is waiting for the original Codex window (foreground=%s)', foreground)
+                    if on_foreground_wait is not None:
+                        on_foreground_wait(True)
+            elif paused or now >= grace_end or (foreground and input_tick(user) != expected_input):
+                if not (paused and not foreground):
+                    break
+            time.sleep(.04)
+    finally:
+        if paused and on_foreground_wait is not None:
+            on_foreground_wait(False)
     foreground = user.GetForegroundWindow()
     foreground_pid = wintypes.DWORD()
     if foreground:
@@ -419,7 +549,8 @@ def wait_for_original_foreground(windows, intent, expected_input, deadline):
     raise RuntimeError('前台窗口已变化，已取消本次连接。')
 
 
-def wait_for_setup_menu(windows, root, intent, *, require_same_input=False):
+def wait_for_setup_menu(windows, root, intent, *, require_same_input=False,
+                        taskbar_deadline=None, on_foreground_wait=None):
     """Wait under the original foreground window before opening the menu once."""
     from comtypes import COMError
     user = windows.user32
@@ -435,7 +566,12 @@ def wait_for_setup_menu(windows, root, intent, *, require_same_input=False):
         user.GetAsyncKeyState.restype = ctypes.c_short
     while time.monotonic() < deadline:
         expected_input = intent['input'] if previous_tick is None else previous_tick
-        wait_for_original_foreground(windows, intent, expected_input, deadline)
+        waiting_since = time.monotonic()
+        if wait_for_original_foreground(windows, intent, expected_input, deadline,
+                                        taskbar_deadline=taskbar_deadline, on_foreground_wait=on_foreground_wait):
+            deadline += time.monotonic() - waiting_since
+            previous_tick = pattern = None
+            quiet_since = time.monotonic()
         tick = input_tick(user)
         if tick is None:
             raise RuntimeError('无法确认当前输入状态。')
@@ -466,7 +602,7 @@ def wait_for_setup_menu(windows, root, intent, *, require_same_input=False):
     raise RuntimeError('输入持续变化，已取消本次连接。')
 
 
-def provision(intent, *, retry=False):
+def provision(intent, *, retry=False, on_foreground_wait=None):
     started = time.perf_counter()
     windows, _ = api()
     user = windows.user32
@@ -474,9 +610,12 @@ def provision(intent, *, retry=False):
         raise RuntimeError('首次连接时请在 Codex 前台按 F8。')
     if retry and not still_user_request(windows, intent):
         raise RuntimeError('原窗口或输入已变化，已取消重建辅助连接。')
-    wait_for_original_foreground(windows, intent, intent['input'], time.monotonic() + FOREGROUND_GRACE_SECONDS)
+    taskbar_deadline = None if retry else intent['captured'] + TASKBAR_WAIT_SECONDS
+    wait_for_original_foreground(windows, intent, intent['input'], time.monotonic() + FOREGROUND_GRACE_SECONDS,
+                                 taskbar_deadline=taskbar_deadline, on_foreground_wait=on_foreground_wait)
     root = native.automation().ControlFromHandle(intent['hwnd'])
-    pattern, intent = wait_for_setup_menu(windows, root, intent, require_same_input=retry)
+    pattern, intent = wait_for_setup_menu(windows, root, intent, require_same_input=retry,
+                                          taskbar_deadline=taskbar_deadline, on_foreground_wait=on_foreground_wait)
     input_ready = time.perf_counter()
     lease = intent | {'expires':time.time()+65}
     MENU_LEASE.write_text(json.dumps(lease), encoding='utf-8')
@@ -568,15 +707,15 @@ def selected_pet_id():
         return None
 
 
-def finish_new_helper(helper, focus_intent, capture_cards):
+def finish_new_helper(helper, focus_intent, capture_cards, *, left_main=None):
     try:
         return finish_prepare(helper, allow_created_foreground=True, capture_cards=capture_cards,
-                              focus_intent=focus_intent)
+                              focus_intent=focus_intent, left_main=left_main)
     finally:
         cleanup_connection_menu()
 
 
-def prepare(intent=None, *, capture_cards=False, on_helper_retry=None):
+def prepare(intent=None, *, capture_cards=False, on_helper_retry=None, on_foreground_wait=None):
     helper = owned_window()
     if helper is not None and intent and intent.get('replace_helper'):
         windows, _ = api()
@@ -591,31 +730,31 @@ def prepare(intent=None, *, capture_cards=False, on_helper_retry=None):
         if intent is None:
             raise RuntimeError('尚未连接。在 Codex 前台按 F8 可尝试一次。')
         source_pet_id = selected_pet_id()
-        helper, focus_intent = provision(intent)
+        helper, focus_intent = provision(intent, on_foreground_wait=on_foreground_wait)
+        left_main = threading.Event()
         try:
-            return finish_new_helper(helper, focus_intent, capture_cards)
+            return finish_new_helper(helper, focus_intent, capture_cards, left_main=left_main)
         except SetupRouteUnavailable:
-            # Only a never-ready helper can be replaced within this press.
-            # Preserve the already-settled input tick and original request age.
             windows, _ = api()
-            if (time.monotonic() - focus_intent['captured'] > HELPER_RETRY_MAX_AGE
-                    or not still_user_request(windows, focus_intent)
-                    or not source_pet_id or selected_pet_id() != source_pet_id):
-                logging.info('Blank helper left untouched: original input, foreground, pet or request age changed')
+            if not source_pet_id or selected_pet_id() != source_pet_id:
+                logging.info('Helper retry skipped: the original pet selection changed or is unknown')
+                raise
+            retry_intent = settle_helper_retry(windows, focus_intent, left_main, on_foreground_wait=on_foreground_wait)
+            if retry_intent is None:
                 raise
             identity = {'hwnd': helper.hwnd, 'pid': focus_intent['pid'], 'original_main_hwnd': focus_intent['hwnd']}
-            if not window_from_state(windows, identity) or not still_user_request(windows, focus_intent):
+            if not window_from_state(windows, identity) or not still_user_request(windows, retry_intent):
                 logging.info('Blank helper left untouched: ownership or original request changed')
                 raise
             close(helper)
             if (window_from_state(windows, identity) or owned_window(recover=False)
-                    or not still_user_request(windows, focus_intent) or selected_pet_id() != source_pet_id):
+                    or not still_user_request(windows, retry_intent) or selected_pet_id() != source_pet_id):
                 logging.info('Helper replacement stopped: helper still exists or original request changed')
                 raise
             logging.info('Blank helper closed; rebuilding once within the original switch request')
             if on_helper_retry is not None:
                 on_helper_retry()
-            replacement, replacement_intent = provision(focus_intent, retry=True)
+            replacement, replacement_intent = provision(retry_intent, retry=True)
             result = finish_new_helper(replacement, replacement_intent, capture_cards)
             if selected_pet_id() != source_pet_id:
                 raise RuntimeError('重建连接期间原生宠物已变化，已取消本次换装。')
@@ -824,7 +963,8 @@ def wait_for_pet_actions(hwnd, seconds):
             time.sleep(0.25)
 
 
-def finish_prepare(helper, target=None, allow_created_foreground=False, *, capture_cards=False, focus_intent=None):
+def finish_prepare(helper, target=None, allow_created_foreground=False, *, capture_cards=False,
+                   focus_intent=None, left_main=None):
     windows, _ = api()
     user = windows.user32
     identity = {'hwnd': helper.hwnd, 'pid': helper.pid}
@@ -833,7 +973,7 @@ def finish_prepare(helper, target=None, allow_created_foreground=False, *, captu
     if focus_intent is None:
         focus_intent = capture_setup_intent()
     try:
-        with preserve_setup_focus(windows, helper, focus_intent):
+        with preserve_setup_focus(windows, helper, focus_intent, left_main=left_main):
             # Alpha-zero Chromium pages can stop publishing accessibility updates.
             # Apply alpha 1 and enable input only after off-screen verification.
             helper = ensure_parked(helper, alpha=1)
