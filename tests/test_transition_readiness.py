@@ -24,6 +24,7 @@ class TransitionReadinessTests(unittest.TestCase):
 
     def window_api(self):
         windows = Mock()
+        windows.enumerate.return_value = []
         windows.user32.GetForegroundWindow.return_value = 99
         windows.user32.IsIconic.return_value = False
         windows.user32.IsZoomed.return_value = False
@@ -40,7 +41,7 @@ class TransitionReadinessTests(unittest.TestCase):
         windows = Mock()
         windows.enumerate.return_value = []
         pattern = Mock(ExpandCollapseState=1)
-        intent = {'hwnd':11,'captured':time.monotonic()}
+        intent = {'hwnd':11,'input':2,'captured':time.monotonic()}
         with patch.object(background, 'api', return_value=(windows,Mock())), \
              patch.object(background, 'same_foreground', return_value=True), \
              patch.object(background.ui_labels, 'pattern', return_value='new'), \
@@ -79,7 +80,7 @@ class TransitionReadinessTests(unittest.TestCase):
         windows = Mock()
         windows.enumerate.return_value = []
         opened = Mock(ExpandCollapseState=1)
-        intent = dict(hwnd=11, captured=time.monotonic())
+        intent = dict(hwnd=11, input=2, captured=time.monotonic())
         with patch.object(background, 'api', return_value=(windows, Mock())), \
              patch.object(background, 'same_foreground', return_value=True), \
              patch.object(background, 'input_tick', return_value=2), \
@@ -199,7 +200,7 @@ class TransitionReadinessTests(unittest.TestCase):
             self.assertIs(background._finish_prepare(helper,'feibi'),card)
         self.assertEqual([call.args[0] for call in read.call_args_list], [11,11,11])
 
-    def test_pending_window_load_polls_routes_more_often_than_the_full_card_tree(self):
+    def test_slow_new_helper_waits_for_route_with_fewer_full_card_scans(self):
         helper, section = self.helper_window(), Mock()
         now = 0
 
@@ -208,7 +209,7 @@ class TransitionReadinessTests(unittest.TestCase):
             now += seconds
 
         def route(*args):
-            return (None, None) if now < 1.5 else ('profile', section)
+            return (None, None) if now < 12 else ('profile', section)
 
         missing = msaa_controls.PetControlsError(['菲比啾比', '菲八啾比'], [], {})
         with patch.object(background.native, 'automation'), \
@@ -222,8 +223,10 @@ class TransitionReadinessTests(unittest.TestCase):
              patch.object(background.msaa_controls, 'pet_actions', side_effect=missing) as scan, \
              patch.object(background, 'wait_for_pet_actions', return_value={'feibi': object()}):
             self.assertTrue(background._finish_prepare(helper, fresh_helper=True)['prepared'])
-        self.assertGreaterEqual(routes.call_count, 10)
-        self.assertEqual(scan.call_count, 2)
+        self.assertGreaterEqual(now, 12)
+        self.assertLess(now, 12.2)
+        self.assertGreaterEqual(routes.call_count, 50)
+        self.assertLessEqual(scan.call_count, 6)
 
     def test_prepared_cards_avoid_a_repeat_scan_and_fall_back_if_a_control_changed(self):
         selector = background.BackgroundSelection.__new__(background.BackgroundSelection)
@@ -493,6 +496,31 @@ class TransitionReadinessTests(unittest.TestCase):
                 background.finish_prepare(helper)
             self.assertEqual([call.args[2] for call in windows.user32.SetLayeredWindowAttributes.call_args_list], [1, 0])
             self.assertEqual(windows.user32.EnableWindow.call_args.args, (11, False))
+
+    def test_reused_helper_returns_focus_only_if_input_still_belongs_to_the_same_press(self):
+        for input_tick, should_restore in [(10, True), (11, False)]:
+            with self.subTest(input_tick=input_tick):
+                windows, helper = self.window_api(), self.helper_window()
+                user = windows.user32
+                user.GetWindowThreadProcessId.side_effect = lambda _, pid: setattr(pid._obj, 'value', helper.pid)
+                windows.process_session.return_value = '22:1'
+                original = {'hwnd': 99, 'pid': helper.pid, 'session': '22:1', 'input': 10}
+
+                def finish(*args, **kwargs):
+                    user.GetForegroundWindow.return_value = helper.hwnd
+                    return {'prepared': True}
+
+                with patch.object(background, 'api', return_value=(windows, Mock())), \
+                     patch.object(background, 'capture_setup_intent', return_value=original), \
+                     patch.object(background, 'input_tick', return_value=input_tick), \
+                     patch.object(background, 'window_from_state', return_value=helper), \
+                     patch.object(background, '_finish_prepare', side_effect=finish), \
+                     patch.object(background, 'invisible'), \
+                     patch.object(background.threading, 'Thread'):
+                    self.assertTrue(background.finish_prepare(helper)['prepared'])
+                self.assertEqual(user.SetForegroundWindow.call_count, int(should_restore))
+                if should_restore:
+                    user.SetForegroundWindow.assert_called_once_with(original['hwnd'])
 
     def test_helper_is_outside_all_monitors_and_never_topmost(self):
         windows=Mock();user=windows.user32

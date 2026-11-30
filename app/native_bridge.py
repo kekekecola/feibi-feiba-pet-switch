@@ -36,6 +36,7 @@ PENDING_RESTORE = []
 SWITCH_QUEUE_SECONDS = 12
 MEMORY_IDLE_SECONDS = 300
 FILE_POLL_INTERVAL_MS = 120
+COLD_CONNECTION_TIMEOUT_SECONDS = 48
 
 
 @dataclass(frozen=True)
@@ -641,7 +642,8 @@ class Bridge:
                     started_player = start_cg()
                 except OSError:
                     logging.warning('Could not start CG alongside the helper setup; worker will retry', exc_info=True)
-            result = self.pool.run(action, token, timeout=32 if intent else (35 if not action else 22),
+            timeout = COLD_CONNECTION_TIMEOUT_SECONDS if intent else (35 if not action else 22)
+            result = self.pool.run(action, token, timeout=timeout,
                                    intent=intent, cg_prestarted=started_player is not None, cancelled=cancelled)
             if action:
                 result['worker_total_ms'] = round((time.perf_counter()-worker_started)*1000, 1)

@@ -1,6 +1,7 @@
 """An owned, invisible native settings window for focus-free pet selection."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import argparse
 import ctypes
 from ctypes import wintypes
@@ -25,6 +26,7 @@ MARKER_VALUE = 0x46484942
 PARKED_STYLES = 0x00080000 | 0x08000000 | 0x80 | 0x20
 CARD_SCAN_INTERVAL = .8
 PREPARED_CARDS_MAX_AGE = .6
+FOREGROUND_GRACE_SECONDS = .35
 _next_recovery_scan = 0
 
 
@@ -203,15 +205,20 @@ def invoke_background(control):
 
 def click_background(control, window):
     """Deliver pointer messages to the matched renderer without cursor/focus input."""
+    from comtypes import COMError
+
     windows, _ = api()
     u = windows.user32
     identity = {'hwnd': window.hwnd, 'pid': window.pid}
     live = ensure_parked(window, alpha=1)
-    bounds = control.BoundingRectangle
+    try:
+        bounds = control.BoundingRectangle
+    except COMError as error:
+        raise ParkingError('control_geometry_unavailable', live) from error
     x, y = (bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2
     left, top, right, bottom = live.rect
-    if not (left <= x < right and top <= y < bottom):
-        raise RuntimeError('后台导航入口已移出辅助窗口。')
+    if bounds.right <= bounds.left or bounds.bottom <= bounds.top or not (left <= x < right and top <= y < bottom):
+        raise ParkingError('control_outside_helper', live)
     candidates = []
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def visit(hwnd, _):
@@ -231,14 +238,19 @@ def click_background(control, window):
         candidates.append(window.hwnd)
     if len(candidates) != 1:
         raise RuntimeError("无法唯一定位后台按钮所在的渲染窗口。")
+    receiver = candidates[0]
     point = wintypes.POINT(x, y)
     u.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
-    if not u.ScreenToClient(candidates[0], ctypes.byref(point)):
+    if not u.ScreenToClient(receiver, ctypes.byref(point)):
         raise ParkingError('renderer_changed', live)
     current = window_from_state(windows, identity)
     reason = parking_problem(u, current)
     if reason or current.rect != live.rect or current.dpi != live.dpi:
         raise ParkingError(reason or 'geometry_changed', current)
+    u.IsChild.argtypes = [wintypes.HWND, wintypes.HWND]
+    u.IsChild.restype = wintypes.BOOL
+    if receiver != window.hwnd and not u.IsChild(window.hwnd, receiver):
+        raise ParkingError('renderer_changed', current)
     position = (point.y & 0xffff) << 16 | (point.x & 0xffff)
     u.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
         wintypes.LPARAM, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
@@ -246,14 +258,19 @@ def click_background(control, window):
     result = ctypes.c_size_t()
     try:
         for message, flags in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
-            if not u.SendMessageTimeoutW(candidates[0], message, flags, position, 2, 1000, ctypes.byref(result)):
+            if not u.SendMessageTimeoutW(receiver, message, flags, position, 2, 1000, ctypes.byref(result)):
                 raise RuntimeError("后台控件没有响应指针消息。")
-    except Exception:
+    except Exception as error:
         # Never leave a provider with a synthetic button-down/capture after a
         # timeout. These messages target only this operation's renderer.
-        u.PostMessageW(candidates[0], 0x0202, 0, position)
-        u.PostMessageW(candidates[0], 0x001f, 0, 0)
-        raise
+        try:
+            if window_from_state(windows, identity) and (receiver == window.hwnd or u.IsChild(window.hwnd, receiver)):
+                u.PostMessageW(receiver, 0x0202, 0, position)
+                u.PostMessageW(receiver, 0x001f, 0, 0)
+        except Exception:
+            logging.exception('Could not release parked renderer input after timeout')
+        # A timed-out message might already have been delivered.
+        raise ParkingError('pointer_delivery_uncertain', current) from error
 
 
 class LastInput(ctypes.Structure):
@@ -312,16 +329,43 @@ def file_pattern(root):
 
 def return_original_focus(windows, intent, helper_hwnd):
     user = windows.user32
-    if not helper_hwnd or user.GetForegroundWindow() != helper_hwnd:
+    if not helper_hwnd or helper_hwnd == intent['hwnd'] or user.GetForegroundWindow() != helper_hwnd:
         return
     if not window_from_state(windows, {'hwnd':helper_hwnd, 'pid':intent['pid']}):
         return
-    if not user.IsWindow(intent['hwnd']) or windows.process_session(intent['pid']) != intent['session']:
+    if (not user.IsWindow(intent['hwnd']) or user.IsIconic(intent['hwnd'])
+            or windows.process_session(intent['pid']) != intent['session']):
         return
     pid = wintypes.DWORD()
     user.GetWindowThreadProcessId(intent['hwnd'], ctypes.byref(pid))
-    if pid.value == intent['pid']:
+    if (pid.value == intent['pid'] and user.GetForegroundWindow() == helper_hwnd
+            and input_tick(user) == intent['input']):
         user.SetForegroundWindow(intent['hwnd'])
+
+
+@contextmanager
+def preserve_setup_focus(windows, helper, intent):
+    if not intent or intent['pid'] != helper.pid or intent['hwnd'] == helper.hwnd:
+        yield
+        return
+    stop = threading.Event()
+    user = windows.user32
+
+    def watch_focus():
+        while not stop.wait(.04):
+            if input_tick(user) != intent['input']:
+                return
+            return_original_focus(windows, intent, helper.hwnd)
+
+    watcher = threading.Thread(target=watch_focus, daemon=True)
+    watcher.start()
+    try:
+        return_original_focus(windows, intent, helper.hwnd)
+        yield
+    finally:
+        stop.set()
+        watcher.join(timeout=.2)
+        return_original_focus(windows, intent, helper.hwnd)
 
 
 def cleanup_connection_menu():
@@ -346,8 +390,29 @@ def cleanup_connection_menu():
         MENU_LEASE.unlink(missing_ok=True)
 
 
+def wait_for_original_foreground(windows, intent, expected_input, deadline):
+    """Allow the original foreground to return on its own, under the same input."""
+    if same_foreground(windows, intent):
+        return
+    user = windows.user32
+    grace_end = min(deadline, time.monotonic() + FOREGROUND_GRACE_SECONDS)
+    while time.monotonic() < grace_end and input_tick(user) == expected_input:
+        if same_foreground(windows, intent) and input_tick(user) == expected_input:
+            logging.info('Original Codex foreground returned during connection')
+            return
+        time.sleep(.04)
+    foreground = user.GetForegroundWindow()
+    foreground_pid = wintypes.DWORD()
+    if foreground:
+        user.GetWindowThreadProcessId(foreground, ctypes.byref(foreground_pid))
+    logging.info('Connection stopped after foreground changed: expected_hwnd=%s foreground_hwnd=%s foreground_pid=%s new_input=%s',
+                 intent['hwnd'], foreground, foreground_pid.value, input_tick(user) != expected_input)
+    raise RuntimeError('前台窗口已变化，已取消本次连接。')
+
+
 def wait_for_setup_menu(windows, root, intent):
     """Wait under the original foreground window before opening the menu once."""
+    from comtypes import COMError
     user = windows.user32
     deadline = time.monotonic() + 6
     previous_tick = None
@@ -358,8 +423,8 @@ def wait_for_setup_menu(windows, root, intent):
         user.GetAsyncKeyState.argtypes = [ctypes.c_int]
         user.GetAsyncKeyState.restype = ctypes.c_short
     while time.monotonic() < deadline:
-        if not same_foreground(windows, intent):
-            raise RuntimeError('前台窗口已变化，已取消本次连接。')
+        expected_input = intent['input'] if previous_tick is None else previous_tick
+        wait_for_original_foreground(windows, intent, expected_input, deadline)
         tick = input_tick(user)
         if tick is None:
             raise RuntimeError('无法确认当前输入状态。')
@@ -370,7 +435,13 @@ def wait_for_setup_menu(windows, root, intent):
         if pattern is None:
             pattern = file_pattern(root)
         if pattern is not None:
-            if pattern.ExpandCollapseState != 0:
+            try:
+                menu_state = pattern.ExpandCollapseState
+            except COMError:
+                pattern = None
+                time.sleep(.08)
+                continue
+            if menu_state != 0:
                 raise RuntimeError('文件菜单正在使用，已取消本次连接。')
             if time.monotonic() - quiet_since >= .25:
                 settled = intent | {'input': tick}
@@ -386,8 +457,9 @@ def provision(intent):
     started = time.perf_counter()
     windows, _ = api()
     user = windows.user32
-    if not same_foreground(windows, intent) or time.monotonic() - intent['captured'] > 10:
+    if time.monotonic() - intent['captured'] > 10:
         raise RuntimeError('首次连接时请在 Codex 前台按 F8。')
+    wait_for_original_foreground(windows, intent, intent['input'], time.monotonic() + FOREGROUND_GRACE_SECONDS)
     root = native.automation().ControlFromHandle(intent['hwnd'])
     pattern, intent = wait_for_setup_menu(windows, root, intent)
     input_ready = time.perf_counter()
@@ -417,12 +489,15 @@ def provision(intent):
             stop.wait(.025)
 
     watcher = None
+    expansion_attempted = False
     try:
+        wait_for_original_foreground(windows, intent, intent['input'], time.monotonic() + FOREGROUND_GRACE_SECONDS)
         if not still_user_request(windows, intent) or pattern.ExpandCollapseState != 0:
-            MENU_LEASE.unlink(missing_ok=True)
             raise RuntimeError('展开菜单前焦点、输入或菜单状态已变化。')
+        expansion_attempted = True
         pattern.Expand(waitTime=0)
         menu = setup_control(root, 'new_window', 1.25)
+        wait_for_original_foreground(windows, intent, intent['input'], time.monotonic() + FOREGROUND_GRACE_SECONDS)
         if menu is None:
             raise RuntimeError('本次未找到新窗口入口。')
         original = {w.hwnd for w in windows.enumerate()}
@@ -432,7 +507,7 @@ def provision(intent):
         watcher.start()
         menu_ready = time.perf_counter()
         invoke_background(menu)
-        stop.wait(4)
+        stop.wait(6)
         if not found:
             raise RuntimeError('Codex 未创建可确认的新窗口。可在需要时再按 F8。')
     finally:
@@ -440,11 +515,14 @@ def provision(intent):
         if watcher:
             watcher.join(timeout=.4)
         if not found:
-            cleanup_connection_menu()
+            if expansion_attempted:
+                cleanup_connection_menu()
+            else:
+                MENU_LEASE.unlink(missing_ok=True)
     logging.info('Connection window: input_and_menu_ready_ms=%.0f new_window_entry_ms=%.0f new_window_parked_ms=%.0f',
                  (input_ready - started) * 1000, (menu_ready - input_ready) * 1000,
                  (time.perf_counter() - menu_ready) * 1000)
-    return found[0]
+    return found[0], intent
 
 
 @dataclass(frozen=True)
@@ -485,39 +563,18 @@ def prepare(intent=None, *, capture_cards=False):
     if helper is None:
         if intent is None:
             raise RuntimeError('尚未连接。在 Codex 前台按 F8 可尝试一次。')
-        helper = provision(intent)
-        windows, _ = api()
-        user = windows.user32
-        stop = threading.Event()
-        original_input = input_tick(user)
-
-        def return_focus():
-            # Never focus the helper. If Codex focused its newly created
-            # window, permit only the remainder of this explicit request.
-            return_original_focus(windows, intent, helper.hwnd)
-
-        def watch_user():
-            while not stop.wait(.025):
-                return_focus()
-                if input_tick(user) != original_input:
-                    break
-
-        watcher = threading.Thread(target=watch_user, daemon=True)
-        watcher.start()
+        helper, focus_intent = provision(intent)
         try:
-            return_focus()
-            return finish_prepare(helper, allow_created_foreground=True, capture_cards=capture_cards)
+            return finish_prepare(helper, allow_created_foreground=True, capture_cards=capture_cards,
+                                  focus_intent=focus_intent)
         finally:
-            stop.set()
-            return_focus()
-            watcher.join(timeout=.2)
             cleanup_connection_menu()
     try:
         actions = msaa_controls.pet_actions(helper.hwnd, native.PET_NAMES)
     except RuntimeError as error:
         if ambiguous_cards(error):
             raise
-        return finish_prepare(helper, capture_cards=capture_cards)
+        return finish_prepare(helper, capture_cards=capture_cards, focus_intent=intent)
     return prepared_result(helper, actions, None, capture_cards, reused=True)
 
 
@@ -567,6 +624,31 @@ def setup_control(root, key, timeout=.2):
     return find_setup_route(root, (key,), timeout)[1]
 
 
+STALE_COORDINATES = frozenset(('control_geometry_unavailable', 'control_outside_helper',
+                               'geometry_changed', 'renderer_changed'))
+
+
+def refresh_setup_control(helper, key):
+    live = ensure_parked(helper, alpha=1)
+    return setup_control(native.automation().ControlFromHandle(live.hwnd), key, .5)
+
+
+def click_setup_control(control, helper, key):
+    try:
+        click_background(control, helper)
+    except ParkingError as error:
+        reason = error.details['reason']
+        if reason not in STALE_COORDINATES:
+            raise
+        refreshed = refresh_setup_control(helper, key)
+        if refreshed is None:
+            raise
+        logging.info('Connection navigation: refreshed %s after %s', key, reason)
+        click_background(refreshed, helper)
+        return refreshed
+    return control
+
+
 def setup_action(control, helper, key):
     """Prefer the observed node's native MSAA action on the parked settings window."""
     from comtypes import COMError
@@ -608,22 +690,43 @@ def navigate_setup(control, helper, key, destination):
                 expand = None
         if not expand or expand.ExpandCollapseState == 0:
             try:
-                click_background(control, helper)
-            except ParkingError:
-                raise
+                clicked_control = click_setup_control(control, helper, key)
+            except ParkingError as error:
+                if error.details['reason'] not in STALE_COORDINATES:
+                    raise
+                next_control = destination(.2)
+                if next_control is not None:
+                    return next_control
+                fresh_control = refresh_setup_control(helper, key)
+                if fresh_control is None:
+                    raise
+                control = fresh_control
+                parked_attempted = True
+                logging.info('Connection navigation: profile coordinates remained stale; trying semantic actions')
             except (COMError, OSError, RuntimeError) as error:
                 logging.info('Connection navigation: parked profile entry unavailable (%s)', error)
             else:
                 parked_attempted = True
                 next_control = destination(1)
-                if next_control is None and expand and expand.ExpandCollapseState == 1:
-                    next_control = destination(2)
-                    if next_control is None:
-                        raise RuntimeError('后台个人资料菜单已打开，设置入口尚未出现。')
+                if next_control is None:
+                    # Once a pointer was delivered, only a menu still proven
+                    # collapsed can safely receive another (semantic) action.
+                    try:
+                        current_expand = clicked_control.GetPattern(native.automation().PatternId.ExpandCollapsePattern)
+                        collapsed = current_expand and current_expand.ExpandCollapseState == 0
+                    except (COMError, OSError):
+                        collapsed = False
+                    if collapsed:
+                        control = clicked_control
+                    else:
+                        next_control = destination(2)
+                        if next_control is None:
+                            raise RuntimeError('后台个人资料菜单没有响应。')
                 if next_control is not None:
                     logging.info('Connection navigation: profile via parked window in %.0f ms',
                                  (time.perf_counter() - started) * 1000)
                     return next_control
+    ensure_parked(helper, alpha=1)
     methods = ('UIA', 'MSAA') if key == 'settings' else ('MSAA', 'UIA')
     for method in methods:
         try:
@@ -637,7 +740,7 @@ def navigate_setup(control, helper, key, destination):
     else:
         if parked_attempted:
             raise RuntimeError('后台个人资料菜单没有响应。')
-        click_background(control, helper)
+        click_setup_control(control, helper, key)
         method = 'parked window'
     next_control = destination(3)
     # Some providers advertise an action which is a no-op. Do not double-toggle
@@ -645,7 +748,7 @@ def navigate_setup(control, helper, key, destination):
     if next_control is None and not parked_attempted and method != 'parked window':
         logging.info('Connection navigation: %s %s did not reach the destination in %.0f ms',
                      key, method, (time.perf_counter() - started) * 1000)
-        click_background(control, helper)
+        click_setup_control(control, helper, key)
         method = 'parked window fallback'
         next_control = destination(3)
     if next_control is None:
@@ -670,19 +773,22 @@ def wait_for_pet_actions(hwnd, seconds):
             time.sleep(0.25)
 
 
-def finish_prepare(helper, target=None, allow_created_foreground=False, *, capture_cards=False):
+def finish_prepare(helper, target=None, allow_created_foreground=False, *, capture_cards=False, focus_intent=None):
     windows, _ = api()
     user = windows.user32
     identity = {'hwnd': helper.hwnd, 'pid': helper.pid}
     user.EnableWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
     prepared = False
+    if focus_intent is None:
+        focus_intent = capture_setup_intent()
     try:
-        # Alpha-zero Chromium pages can stop publishing accessibility updates.
-        # Apply alpha 1 and enable input only after off-screen verification.
-        helper = ensure_parked(helper, alpha=1)
-        prepared = True
-        user.EnableWindow(helper.hwnd, True)
-        return _finish_prepare(helper, target, fresh_helper=allow_created_foreground, capture_cards=capture_cards)
+        with preserve_setup_focus(windows, helper, focus_intent):
+            # Alpha-zero Chromium pages can stop publishing accessibility updates.
+            # Apply alpha 1 and enable input only after off-screen verification.
+            helper = ensure_parked(helper, alpha=1)
+            prepared = True
+            user.EnableWindow(helper.hwnd, True)
+            return _finish_prepare(helper, target, fresh_helper=allow_created_foreground, capture_cards=capture_cards)
     finally:
         live = window_from_state(windows, identity) if prepared else None
         if live:
@@ -704,7 +810,10 @@ def _finish_prepare(helper, target=None, fresh_helper=False, *, capture_cards=Fa
     # New windows may asynchronously restore the settings route. Wait for a
     # usable route rather than treating its temporary blank tree as menu failure.
     started = time.monotonic()
-    deadline = started + 10
+    deadline = started + (16 if fresh_helper else 10)
+    # While a new renderer loads, probe its route often and leave more time
+    # between expensive whole-tree scans. Keep the existing path for a reused window.
+    card_scan_interval = 2.4 if fresh_helper else CARD_SCAN_INTERVAL
     next_card_scan = started
     uia_seconds = card_seconds = 0
     uia_scans = card_scans = 0
@@ -738,7 +847,7 @@ def _finish_prepare(helper, target=None, fresh_helper=False, *, capture_cards=Fa
                 scan_finished = time.monotonic()
                 card_seconds += scan_finished - now
                 card_scans += 1
-                next_card_scan = scan_finished + CARD_SCAN_INTERVAL
+                next_card_scan = scan_finished + card_scan_interval
             if actions is not None:
                 break
         if not uia_scans:
@@ -791,7 +900,7 @@ def _finish_prepare(helper, target=None, fresh_helper=False, *, capture_cards=Fa
             if section is None:
                 raise
             logging.info('Connection navigation: retrying the pets tab on the parked window')
-            click_background(section, helper)
+            click_setup_control(section, helper, 'pets')
             actions = wait_for_pet_actions(helper.hwnd, 5)
     logging.info('Connection navigation: pet cards ready in %.0f ms', (time.monotonic() - pet_page_started) * 1000)
     return prepared_result(helper, actions, target, capture_cards, reused=False)
