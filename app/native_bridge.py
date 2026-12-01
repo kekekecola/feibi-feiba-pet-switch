@@ -548,7 +548,7 @@ class Bridge:
                 return
             last_error = self.state.get('error') or ''
             details = self.state.get('control_details') or {}
-            replace = helper and (details.get('kind') == 'helper_parking' or last_error.startswith(
+            replace = helper and (details.get('kind') in ('helper_parking', 'helper_not_ready') or last_error.startswith(
                 ('后台导航没有响应', '后台个人资料菜单', '辅助 GPT 窗口尚未加载完成', '只允许操作已停放的后台设置控件')))
             if not helper or replace:
                 if time.monotonic() < self.next_manual_reconnect:

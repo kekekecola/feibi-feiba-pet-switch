@@ -250,6 +250,19 @@ class TransitionReadinessTests(unittest.TestCase):
             self.assertIs(selector.prepare('feiba', prepared_cards=prepared), fresh)
         scan.assert_called_once()
 
+    def test_settings_destination_rebinds_to_the_current_route_of_the_same_window(self):
+        windows, helper = self.window_api(), self.helper_window()
+        old_root, new_root, pets = object(), object(), object()
+        with patch.object(background, 'api', return_value=(windows, Mock())), \
+             patch.object(background, 'window_from_state', return_value=helper) as live, \
+             patch.object(background.native, 'automation') as auto, \
+             patch.object(background, 'setup_control', side_effect=[None, pets]) as find, \
+             patch.object(background.time, 'sleep'):
+            auto.return_value.ControlFromHandle.side_effect = [old_root, new_root]
+            self.assertIs(background.observe_setup_destination(helper, 'pets', 1), pets)
+        self.assertEqual(live.call_count, 2)
+        self.assertEqual([call.args for call in find.call_args_list], [(old_root, 'pets', 0), (new_root, 'pets', 0)])
+
     def test_fresh_helper_uses_ready_navigation_before_searching_for_pet_cards(self):
         helper, settings_entry, pets_entry = SimpleNamespace(hwnd=11), Mock(), Mock()
         with patch.object(background.native, 'automation'), \

@@ -86,3 +86,22 @@ class ColdConnectionRecoveryTests(unittest.TestCase):
             background.prepare(self.intent)
         self.close.assert_not_called()
         self.provision.assert_called_once_with(self.intent, on_foreground_wait=None)
+
+    def test_settings_without_pet_entry_can_rebuild_with_the_original_press(self):
+        self.finish_prepare.side_effect = [background.SetupRouteUnavailable('pets'), self.actions]
+        self.assertIs(background.prepare(self.intent), self.actions)
+        self.close.assert_called_once_with(self.first)
+        self.provision.assert_called_with(self.settled, retry=True)
+
+    def test_unusable_coordinates_before_any_pointer_delivery_can_rebuild(self):
+        self.finish_prepare.side_effect = [background.ParkingError('control_outside_helper'), self.actions]
+        self.assertIs(background.prepare(self.intent), self.actions)
+        self.close.assert_called_once_with(self.first)
+        self.provision.assert_called_with(self.settled, retry=True)
+
+    def test_pointer_delivery_timeout_does_not_rebuild_or_repeat_the_action(self):
+        self.finish_prepare.side_effect = background.ParkingError('pointer_delivery_uncertain')
+        with self.assertRaises(background.ParkingError):
+            background.prepare(self.intent)
+        self.close.assert_not_called()
+        self.provision.assert_called_once_with(self.intent, on_foreground_wait=None)

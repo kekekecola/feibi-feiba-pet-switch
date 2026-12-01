@@ -49,9 +49,14 @@ class ParkingError(RuntimeError):
 class SetupRouteUnavailable(RuntimeError):
     """The helper never exposed navigation or usable pet cards."""
 
-    def __init__(self):
-        super().__init__('辅助 GPT 窗口尚未加载完成。')
+    def __init__(self, destination=None):
+        if destination == 'pets':
+            super().__init__('后台设置尚未显示宠物入口。')
+        else:
+            super().__init__('辅助 GPT 窗口尚未加载完成。')
         self.details = {'kind': 'helper_not_ready', 'reason': 'setup_route_unavailable'}
+        if destination is not None:
+            self.details['destination'] = destination
 
 
 def api():
@@ -734,7 +739,9 @@ def prepare(intent=None, *, capture_cards=False, on_helper_retry=None, on_foregr
         left_main = threading.Event()
         try:
             return finish_new_helper(helper, focus_intent, capture_cards, left_main=left_main)
-        except SetupRouteUnavailable:
+        except (SetupRouteUnavailable, ParkingError) as error:
+            if isinstance(error, ParkingError) and error.details['reason'] not in STALE_COORDINATES:
+                raise
             windows, _ = api()
             if not source_pet_id or selected_pet_id() != source_pet_id:
                 logging.info('Helper retry skipped: the original pet selection changed or is unknown')
@@ -744,14 +751,14 @@ def prepare(intent=None, *, capture_cards=False, on_helper_retry=None, on_foregr
                 raise
             identity = {'hwnd': helper.hwnd, 'pid': focus_intent['pid'], 'original_main_hwnd': focus_intent['hwnd']}
             if not window_from_state(windows, identity) or not still_user_request(windows, retry_intent):
-                logging.info('Blank helper left untouched: ownership or original request changed')
+                logging.info('Unready helper left untouched: ownership or original request changed')
                 raise
             close(helper)
             if (window_from_state(windows, identity) or owned_window(recover=False)
                     or not still_user_request(windows, retry_intent) or selected_pet_id() != source_pet_id):
                 logging.info('Helper replacement stopped: helper still exists or original request changed')
                 raise
-            logging.info('Blank helper closed; rebuilding once within the original switch request')
+            logging.info('Unready helper closed; rebuilding once within the original switch request (%s)', error.details)
             if on_helper_retry is not None:
                 on_helper_retry()
             replacement, replacement_intent = provision(retry_intent, retry=True)
@@ -814,6 +821,26 @@ def setup_control(root, key, timeout=.2):
     return find_setup_route(root, (key,), timeout)[1]
 
 
+def observe_setup_destination(helper, key, timeout):
+    """Read from the same owned HWND, rebinding after renderer route changes."""
+    from comtypes import COMError
+    windows, _ = api()
+    identity = {'hwnd': helper.hwnd, 'pid': helper.pid}
+    auto = native.automation()
+    deadline = time.monotonic() + timeout
+    while True:
+        if not window_from_state(windows, identity):
+            raise ParkingError('ownership_changed')
+        try:
+            root = auto.ControlFromHandle(helper.hwnd)
+            control = setup_control(root, key, 0) if root is not None else None
+        except COMError:
+            control = None
+        if control is not None or time.monotonic() >= deadline:
+            return control
+        time.sleep(.15)
+
+
 STALE_COORDINATES = frozenset(('control_geometry_unavailable', 'control_outside_helper',
                                'geometry_changed', 'renderer_changed'))
 
@@ -854,9 +881,55 @@ def setup_action(control, helper, key):
     return msaa_controls.semantic_action(helper.hwnd, label)
 
 
+def navigate_settings(control, helper, destination):
+    """Open Settings, then wait for its Pets entry to bind on the new route."""
+    started = time.perf_counter()
+    for method in ('UIA', 'MSAA'):
+        ensure_parked(helper, alpha=1)
+        try:
+            if method == 'UIA':
+                invoke_background(control)
+            else:
+                msaa_controls.execute(setup_action(control, helper, 'settings'))
+            wait = 3
+        except Exception:
+            logging.debug('Settings %s action unavailable', method, exc_info=True)
+            wait = .6
+        next_control = destination(wait)
+        if next_control is not None:
+            logging.info('Connection navigation: settings via %s in %.0f ms',
+                         method, (time.perf_counter() - started) * 1000)
+            return next_control
+        control = refresh_setup_control(helper, 'settings')
+        next_control = destination(0)
+        if next_control is not None:
+            return next_control
+        if control is None:
+            # The menu entry normally disappears when Settings opens.
+            # Give the destination time to load without invoking the old menu.
+            logging.info('Connection navigation: settings menu gone; waiting for pet settings')
+            break
+    else:
+        try:
+            click_setup_control(control, helper, 'settings')
+        except ParkingError as error:
+            if error.details['reason'] not in STALE_COORDINATES:
+                raise
+            logging.info('Connection navigation: settings coordinates unavailable; waiting for pet settings')
+
+    next_control = destination(4)
+    if next_control is None:
+        raise SetupRouteUnavailable('pets')
+    logging.info('Connection navigation: pet settings appeared after %.0f ms',
+                 (time.perf_counter() - started) * 1000)
+    return next_control
+
+
 def navigate_setup(control, helper, key, destination):
     """Navigate on the parked window and return the observed destination."""
     from comtypes import COMError
+    if key == 'settings':
+        return navigate_settings(control, helper, destination)
     started = time.perf_counter()
     ensure_parked(helper, alpha=1)
     parked_attempted = False
@@ -917,8 +990,7 @@ def navigate_setup(control, helper, key, destination):
                                  (time.perf_counter() - started) * 1000)
                     return next_control
     ensure_parked(helper, alpha=1)
-    methods = ('UIA', 'MSAA') if key == 'settings' else ('MSAA', 'UIA')
-    for method in methods:
+    for method in ('MSAA', 'UIA'):
         try:
             if method == 'UIA':
                 invoke_background(control)
@@ -1068,7 +1140,8 @@ def _finish_prepare(helper, target=None, fresh_helper=False, *, capture_cards=Fa
         control = navigate_setup(control, helper, 'profile', lambda timeout: setup_control(r, 'settings', timeout))
         route = 'settings'
     if route == 'settings':
-        control = navigate_setup(control, helper, 'settings', lambda timeout: setup_control(r, 'pets', timeout))
+        control = navigate_setup(control, helper, 'settings',
+                                 lambda timeout: observe_setup_destination(helper, 'pets', timeout))
     section = control
     pet_page_started = time.monotonic()
     used_uia = False
